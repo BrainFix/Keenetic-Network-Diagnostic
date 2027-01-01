@@ -25,11 +25,11 @@ jobs:
           curl --fail --silent --show-error --location --retry 3 \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H 'Accept: application/vnd.github+json' \
-            'https://api.github.com/repos/BrainFix/Keenetic-Network-Diagnostic/actions/artifacts/18424385010/zip' \
+            'https://api.github.com/repos/BrainFix/Keenetic-Network-Diagnostic/actions/artifacts/18432035333/zip' \
             -o "$dir/artifact.zip"
-          (cd "$dir" && printf '%s  artifact.zip\n' '0dbdb978d3d4084c04420a8c6b66f8b0aa87e77ecff94034180eac1ad08fd2c7' | sha256sum -c -)
+          (cd "$dir" && printf '%s  artifact.zip\n' '1ca7d3c437a82bda78bdf1d382e08aada439790d133ff59a0a49f40d47cb8b73' | sha256sum -c -)
           unzip -q "$dir/artifact.zip" -d "$dir/files"
-          (cd "$dir/files" && sha256sum -c SHA256SUMS && sh -n knd-install-1.1.0-dev.5.sh)
+          (cd "$dir/files" && sha256sum -c SHA256SUMS && sh -n knd-install-1.1.0-dev.6.sh)
       - name: Publish to test-dist (not a release)
         run: |
           set -eu
@@ -41,26 +41,26 @@ jobs:
             [ "$rc" = 2 ] || exit "$rc"
             git switch --orphan test-dist
           fi
-          dest='1.1.0-dev.5'
+          dest='1.1.0-dev.6'
           src="$RUNNER_TEMP/knd-test/files"
-          if [ -e "$dest/knd-install-1.1.0-dev.5.sh" ]; then
-            cmp "$src/knd-install-1.1.0-dev.5.sh" "$dest/knd-install-1.1.0-dev.5.sh"
+          if [ -e "$dest/knd-install-1.1.0-dev.6.sh" ]; then
+            cmp "$src/knd-install-1.1.0-dev.6.sh" "$dest/knd-install-1.1.0-dev.6.sh"
             cmp "$src/SHA256SUMS" "$dest/SHA256SUMS"
           else
             mkdir -p "$dest"
-            cp "$src/knd-install-1.1.0-dev.5.sh" "$src/SHA256SUMS" "$dest/"
-            printf '%s\n' '# KND test distribution' 'Test installer only; no official release. Original verified build: https://github.com/BrainFix/Keenetic-Network-Diagnostic/actions/runs/53194663516' > README.md
+            cp "$src/knd-install-1.1.0-dev.6.sh" "$src/SHA256SUMS" "$dest/"
+            printf '%s\n' '# KND test distribution' 'Test installer only; no official release. Original verified build: https://github.com/BrainFix/Keenetic-Network-Diagnostic/actions/runs/53214497555' > README.md
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            git add -- "$dest/knd-install-1.1.0-dev.5.sh" "$dest/SHA256SUMS" README.md
-            git commit -m 'Publish verified KND 1.1.0-dev.5 test installer'
+            git add -- "$dest/knd-install-1.1.0-dev.6.sh" "$dest/SHA256SUMS" README.md
+            git commit -m 'Publish verified KND 1.1.0-dev.6 test installer'
             git push origin HEAD:refs/heads/test-dist
           fi
           commit=$(git rev-parse HEAD)
           echo "PUBLIC_COMMIT=$commit"
           cat "$dest/SHA256SUMS"
-          url="https://raw.githubusercontent.com/BrainFix/Keenetic-Network-Diagnostic/$commit/$dest/knd-install-1.1.0-dev.5.sh"
+          url="https://raw.githubusercontent.com/BrainFix/Keenetic-Network-Diagnostic/$commit/$dest/knd-install-1.1.0-dev.6.sh"
           echo "PUBLIC_URL=$url"
           curl --fail --silent --show-error --location --retry 5 --retry-all-errors --retry-delay 3 "$url" -o "$RUNNER_TEMP/knd-public.sh"
-          cmp "$dest/knd-install-1.1.0-dev.5.sh" "$RUNNER_TEMP/knd-public.sh"
+          cmp "$dest/knd-install-1.1.0-dev.6.sh" "$RUNNER_TEMP/knd-public.sh"
           echo 'PASS: unauthenticated public installer download matches verified artifact'
