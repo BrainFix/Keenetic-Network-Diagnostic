@@ -63,22 +63,21 @@ running() {
 }
 owned() { [ -d "$BASE" ] && [ ! -L "$BASE" ] && [ -f "$TAG" ] && [ "$(cat "$TAG")" = 'Keenetic Network Diagnostic 1' ]; }
 operation_lock() {
+    # mkdir is atomic. Never steal a lock during this boot: checking an
+    # owner and then removing the directory races with normal release/reacquire.
+    # The boot suffix permits recovery after power loss without touching a
+    # live lock. Stale same-boot locks fail closed rather than overlap commands.
+    boot=$(cat /proc/sys/kernel/random/boot_id) || die 'Cannot read boot ID'
+    case "$boot" in ''|*[!0-9a-fA-F-]*) die 'Invalid boot ID';; esac
+    OPLOCK="$OPLOCK.$boot"
     i=0
     while ! mkdir "$OPLOCK" 2>/dev/null; do
-        if [ -r "$OPLOCK/owner" ]; then
-            read -r op_pid op_st op_boot < "$OPLOCK/owner" || :
-            case "${op_pid:-}" in ''|*[!0-9]*) :;; *)
-                if [ "${op_boot:-}" != "$(cat /proc/sys/kernel/random/boot_id)" ] ||
-                   [ "${op_st:-}" != "$(starttime "$op_pid")" ]; then
-                    rm -f "$OPLOCK/owner"; rmdir "$OPLOCK" 2>/dev/null || :
-                fi ;;
-            esac
-        fi
-        [ "$i" -lt 20 ] || die 'Another KND operation is still in progress; retry.'
+        [ "$i" -lt 20 ] || die 'Another KND operation is still in progress (or stale lock); retry or reboot if no operation is running.'
         sleep 1; i=$((i+1))
     done
-    printf '%s %s %s\n' "$$" "$(starttime "$$")" "$(cat /proc/sys/kernel/random/boot_id)" > "$OPLOCK/owner" || die 'Cannot acquire operation lock'
     trap 'rm -f "$OPLOCK/owner"; rmdir "$OPLOCK" 2>/dev/null || :' EXIT
+    trap 'exit 130' INT TERM HUP
+    printf '%s %s %s\n' "$$" "$(starttime "$$")" "$boot" > "$OPLOCK/owner" || die 'Cannot acquire operation lock'
 }
 with_incident_lock() (
     OPLOCK="$BASE/incident.lock"
@@ -394,7 +393,7 @@ run_worker() {
         finish_caps
         printf '%s uptime=%s\n' "$(stamp)" "$(mono)" > "$d/end.txt"
         # Failure at the size cap is a recorded gap, not evidence of packet loss.
-        if [ "$reason" = STOP_REQUEST ] && [ -s "$INCIDENTS" ] && [ "$(sizek "$WORK")" -ge "$BUDGET" ]; then reason=MARKED_STORAGE_LIMIT; break; fi
+        if [ "$reason" = STOP_REQUEST ] && [ ! -f "$WORK/stop.request" ] && [ -s "$INCIDENTS" ] && [ "$(sizek "$WORK")" -ge "$BUDGET" ]; then reason=MARKED_STORAGE_LIMIT; break; fi
     done
     [ ! -f "$UNINSTALL" ] || return 0
     with_incident_lock touch "$BASE/finalizing" || return 1
