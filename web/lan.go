@@ -20,7 +20,6 @@ import (
  "net/http"
  "os"
  "path/filepath"
- "strings"
  "syscall"
  "time"
 )
@@ -62,6 +61,7 @@ func setupLAN(base string,args []string)error{
  iface:=f.String("interface","br0","LAN network interface")
  preferred:=f.String("ip","","optional specific LAN address")
  if e:=f.Parse(args);e!=nil{return e};if f.NArg()!=0{return errors.New("unexpected setup arguments")}
+ password,e:=readPassword(os.Stdin);if e!=nil{return e}
  ip,network,e:=lanAddress(*iface,*preferred);if e!=nil{return e}
  cfg:=lanConfig{*iface,ip.String(),network.String(),"8088"}
  cert,key,fp,e:=newCertificate(ip);if e!=nil{return e}
@@ -69,7 +69,7 @@ func setupLAN(base string,args []string)error{
  for _,file:=range []struct{name string;content []byte}{{"lan.json",b},{"lan-cert.pem",cert},{"lan-key.pem",key}}{
   if e=createExclusive(filepath.Join(base,file.name),file.content,0600);e!=nil{return e}
  }
- if e=createToken(filepath.Join(base,"web-token"));e!=nil{return e}
+ if e=storePassword(base,password,false);e!=nil{return e}
  fmt.Printf("URL: https://%s\nUsername: knd\nCertificate SHA256: %X\n",net.JoinHostPort(cfg.IP,cfg.Port),fp)
  return nil
 }
@@ -78,8 +78,7 @@ func serveLAN(base string)error{
  var c lanConfig;if e=json.Unmarshal(b,&c);e!=nil{return e}
  ip,n,e:=lanAddress(c.Interface,c.IP);if e!=nil{return e}
  if ip.String()!=c.IP||n.String()!=c.CIDR||c.Port!="8088"{return errors.New("LAN address/configuration changed; refuse to listen")}
- token,e:=os.ReadFile(filepath.Join(base,"web-token"));if e!=nil{return e}
- secret:=strings.TrimSpace(string(token));if len(secret)!=48{return errors.New("invalid password")}
+ verifier,e:=loadPassword(base);if e!=nil{return e}
  pair,e:=tls.LoadX509KeyPair(filepath.Join(base,"lan-cert.pem"),filepath.Join(base,"lan-key.pem"));if e!=nil{return e}
  parsed,e:=x509.ParseCertificate(pair.Certificate[0]);if e!=nil{return e}
  if e=parsed.VerifyHostname(c.IP);e!=nil{return e}
@@ -92,7 +91,7 @@ func serveLAN(base string)error{
   if e:=raw.Control(func(fd uintptr){sockErr=syscall.SetsockoptString(int(fd),syscall.SOL_SOCKET,syscall.SO_BINDTODEVICE,c.Interface)});e!=nil{return e};return sockErr
  }}
  listener,e:=lc.Listen(context.Background(),"tcp4",host);if e!=nil{return e};defer listener.Close()
- d:=&dashboard{base:base,cli:"/opt/bin/kndctl",secret:secret,host:host,lan:n}
+ d:=&dashboard{base:base,cli:"/opt/bin/kndctl",verifier:verifier,host:host,lan:n}
  srv:=&http.Server{Addr:host,Handler:d.handler(),ReadHeaderTimeout:5*time.Second,ReadTimeout:12*time.Second,WriteTimeout:120*time.Second,IdleTimeout:30*time.Second,MaxHeaderBytes:8192,ErrorLog:log.New(io.Discard,"",0),TLSConfig:&tls.Config{MinVersion:tls.VersionTLS12,Certificates:[]tls.Certificate{pair}}}
  ready:=filepath.Join(base,"web.ready")
  if e=os.WriteFile(ready,[]byte(fmt.Sprint(os.Getpid())),0600);e!=nil{return e}

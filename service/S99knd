@@ -17,6 +17,7 @@ running() {
     kill -0 "$p" 2>/dev/null
 }
 start() {
+    [ ! -f "$BASE/uninstall.request" ] || return 1
     running && { echo 'KND panel already running'; return 0; }
     [ -x "$BIN" ] && [ -f "$BASE/lan.json" ] || return 1
     rm -f "$PID" "$READY"

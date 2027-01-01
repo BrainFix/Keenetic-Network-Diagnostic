@@ -12,6 +12,7 @@ f=sys.argv[sys.argv.index('-w')+1]
 signal.signal(signal.SIGTERM,lambda *a:sys.exit(0))
 with open(f,'wb') as h:
  h.write(struct.pack('<IHHIIII',0xa1b2c3d4,2,4,0,0,160,1));h.flush()
+ open(f+'.pid','w').write(str(os.getpid()))
  while True: time.sleep(.1)
 ''')
     mock('curl','''#!/usr/bin/env python3
@@ -75,6 +76,18 @@ else: print(out)
         rows=[json.loads(row) for n in t.getnames() if n.endswith('mihomo.jsonl') for row in t.extractfile(n)]
         assert rows and {c['id'] for c in rows[0]['connections']}=={'tv','other'}
     assert not (data/'active').exists()
+    a.unlink()
+    run(cli,'start','192.0.2.10','1','5','lo','eth3')
+    time.sleep(2)
+    assert (data/'active').exists()
+    pids=[int(p.read_text()) for p in (data/'session/segments').glob('seg-*/*.pcap.pid')]
+    assert pids
     run(cli,'uninstall','--yes')
     assert not data.exists() and not cli.exists()
-    print('PASS: install/start/rotation/mark/auto-stop/archive/filter/uninstall')
+    for pid in pids:
+        stat=pathlib.Path(f'/proc/{pid}/stat')
+        try: state=stat.read_text().split(') ')[1].split()[0]
+        except FileNotFoundError: continue
+        assert state=='Z', (pid,state)
+
+    print('PASS: install/start/rotation/mark/auto-stop/archive/filter/active-uninstall')

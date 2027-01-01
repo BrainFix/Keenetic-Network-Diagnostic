@@ -4,3 +4,5 @@ package/
 *.jsonl
 web-token
 __pycache__/
+password.json
+lan-key.pem

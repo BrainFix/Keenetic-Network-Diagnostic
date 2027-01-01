@@ -1,5 +1,5 @@
 #!/bin/sh
-# Keenetic Network Diagnostic 1.1.0-dev.2 - Entware / BusyBox ash
+# Keenetic Network Diagnostic 1.1.0-dev.3 - Entware / BusyBox ash
 # No network configuration changes. All API requests are read-only.
 set -u
 umask 077
@@ -14,7 +14,7 @@ POLL=5
 LAN=br0
 WAN=eth3
 API=http://127.0.0.1:9090
-VERSION=1.1.0-dev.2
+VERSION=1.1.0-dev.3
 SEG=30
 POST=180
 # du -k is allocated KiB. Reserve space for active segment + archive.
@@ -23,6 +23,8 @@ WORK="$BASE/session"
 RING="$WORK/segments"
 ARCH="$BASE/knd-incident.tar.gz"
 TAG="$BASE/.knd-diagnostic"
+UNINSTALL="$BASE/uninstall.request"
+OPLOCK="$BASE/operation.lock"
 err() { printf '%s\n' "$*" >&2; }
 die() { err "$*"; exit 1; }
 stamp() { date '+%Y-%m-%dT%H:%M:%S%z'; }
@@ -38,6 +40,39 @@ running() {
       kill -0 "$p" 2>/dev/null && [ "$(sed 's/^.*) //' "/proc/$p/stat" 2>/dev/null | awk '{print $1}')" != Z ]
 }
 owned() { [ -d "$BASE" ] && [ ! -L "$BASE" ] && [ -f "$TAG" ] && [ "$(cat "$TAG")" = 'Keenetic Network Diagnostic 1' ]; }
+operation_lock() {
+    i=0
+    while ! mkdir "$OPLOCK" 2>/dev/null; do
+        if [ -r "$OPLOCK/owner" ]; then
+            read -r op_pid op_st op_boot < "$OPLOCK/owner" || :
+            case "${op_pid:-}" in ''|*[!0-9]*) :;; *)
+                if [ "${op_boot:-}" != "$(cat /proc/sys/kernel/random/boot_id)" ] ||
+                   [ "${op_st:-}" != "$(starttime "$op_pid")" ]; then
+                    rm -f "$OPLOCK/owner"; rmdir "$OPLOCK" 2>/dev/null || :
+                fi ;;
+            esac
+        fi
+        [ "$i" -lt 20 ] || die 'Another KND operation is still in progress; retry.'
+        sleep 1; i=$((i+1))
+    done
+    printf '%s %s %s\n' "$$" "$(starttime "$$")" "$(cat /proc/sys/kernel/random/boot_id)" > "$OPLOCK/owner" || die 'Cannot acquire operation lock'
+    trap 'rm -f "$OPLOCK/owner"; rmdir "$OPLOCK" 2>/dev/null || :' EXIT
+}
+password_input() (
+    need stty
+    state=$(stty -g < /dev/tty) || die 'A terminal is required to set the password.'
+    trap 'stty "$state" < /dev/tty 2>/dev/null || :' EXIT
+    trap 'exit 130' INT TERM HUP
+    stty -echo < /dev/tty || die 'Cannot hide password'
+    printf 'Password (minimum 12 characters): ' > /dev/tty
+    IFS= read -r pw < /dev/tty || die 'Password input cancelled'
+    printf '\nRepeat password: ' > /dev/tty
+    IFS= read -r repeat < /dev/tty || die 'Password input cancelled'
+    stty "$state" < /dev/tty
+    printf '\n' > /dev/tty
+    [ "$pw" = "$repeat" ] || die 'Passwords do not match'
+    printf '%s\n' "$pw" | /opt/bin/knd-web "$@"
+)
 root() { [ "$(id -u)" = 0 ] || die 'Run as root.'; }
 need() { for c in "$@"; do command -v "$c" >/dev/null 2>&1 || die "Missing: $c"; done; }
 settings() {
@@ -268,6 +303,7 @@ run_worker() {
         # Failure at the size cap is a recorded gap, not evidence of packet loss.
         if [ -f "$WORK/mark.first" ] && [ "$(sizek "$WORK")" -ge "$BUDGET" ]; then reason=MARKED_STORAGE_LIMIT; break; fi
     done
+    [ ! -f "$UNINSTALL" ] || return 0
     event "END reason=$reason"
     printf '%s\n' "$reason" > "$WORK/result.txt"
     touch "$BASE/finalizing"
@@ -275,6 +311,8 @@ run_worker() {
     archive
 }
 start_cmd() {
+    operation_lock
+    [ ! -f "$UNINSTALL" ] || die 'Uninstall in progress; retry uninstall.'
     settings "$@"
     preflight
     [ ! -e /opt/prism-diag/active ] || die 'Stop Prism Diagnostic before starting KND (avoid parallel capture).'
@@ -309,6 +347,7 @@ status_cmd() {
     df -h "$BASE"
 }
 mark_cmd() {
+    [ ! -f "$UNINSTALL" ] || die 'Uninstall in progress.'
     running && [ ! -f "$BASE/finalizing" ] || die 'Not recording.'
     [ "$#" -le 1 ] || die 'Usage: mark [restart|recovered]'
     label=${1:-incident}
@@ -322,6 +361,7 @@ mark_cmd() {
     echo "Marked: $label at $(stamp)"
 }
 stop_cmd() {
+    [ ! -f "$UNINSTALL" ] || die 'Uninstall in progress.'
     if running && [ ! -f "$BASE/finalizing" ]; then touch "$WORK/stop.request" || die 'Cannot request stop'; fi
     if [ -f "$BASE/active" ] && ! running && [ -s "$BASE/active" ] &&
       [ "$(cat "$BASE/active")" != "$(cat /proc/sys/kernel/random/boot_id)" ]; then
@@ -334,23 +374,55 @@ stop_cmd() {
     i=0
     while [ -f "$BASE/active" ] && [ "$i" -lt 90 ]; do sleep 1; i=$((i+1)); done
     [ ! -f "$BASE/active" ] || die 'Worker still finalizing or interrupted; use status. Do not delete raw files.'
+    [ ! -f "$UNINSTALL" ] || return 0
     if [ -f "$ARCH" ]; then
         echo "Archive: $ARCH"
         [ ! -f "$BASE/last-result.txt" ] || { printf 'Stop reason: '; cat "$BASE/last-result.txt"; }
     elif [ -d "$WORK" ]; then archive && echo "Archive: $ARCH" || die 'Archive failed; raw retained.'
     else echo 'No recording.'; fi
 }
-uninstall_cmd() {
-    [ "${1:-}" = --yes ] || die 'Uninstall deletes all diagnostic data. Confirm: kndctl uninstall --yes'
-    ! running && [ ! -f "$BASE/active" ] || die 'Stop recording first; do not remove an active session'
-    owned || die 'Unknown work directory; refusing removal'
-    if [ -f "$BASE/lan.json" ] && [ -f /opt/etc/init.d/S99knd ]; then
-        sh /opt/etc/init.d/S99knd stop || die 'Cannot stop web service'
-        rm -f /opt/etc/init.d/S99knd /opt/bin/knd-web || die 'Cannot remove web service'
-    fi
-    rm -rf "$BASE" && rm -f "$BIN" || die 'Removal failed' 
-    echo 'Keenetic Network Diagnostic removed.'
+# Only KND tcpdump children with exact capture paths may be terminated if orphaned.
+orphan_captures() {
+    for proc in /proc/[0-9]*; do
+        q=${proc##*/}
+        [ "$(cat "$proc/comm" 2>/dev/null)" = tcpdump ] || continue
+        st=$(starttime "$q")
+        tr '\000' '\n' < "$proc/cmdline" 2>/dev/null | awk -v prefix="$RING/" '
+          prev=="-w" && index($0,prefix)==1 {rest=substr($0,length(prefix)+1);if(rest~/^seg-[0-9]+\/(lan|wan)\.pcap$/) found=1}
+          {prev=$0} END{exit !found}' || continue
+        [ -n "$st" ] && [ "$(starttime "$q")" = "$st" ] || continue
+        kill -TERM "$q" 2>/dev/null || :
+        j=0
+        while [ "$(starttime "$q")" = "$st" ] && [ "$(sed 's/^.*) //' "$proc/stat" 2>/dev/null | awk '{print $1}')" != Z ] && [ "$j" -lt 5 ]; do sleep 1; j=$((j+1)); done
+        if [ "$(starttime "$q")" = "$st" ] && [ "$(sed 's/^.*) //' "$proc/stat" 2>/dev/null | awk '{print $1}')" != Z ]; then
+            kill -KILL "$q" 2>/dev/null || :
+            sleep 1
+            [ "$(starttime "$q")" != "$st" ] || [ "$(sed 's/^.*) //' "$proc/stat" 2>/dev/null | awk '{print $1}')" = Z ] || return 1
+        fi
+    done
 }
+uninstall_cmd() {
+    [ "$#" -eq 1 ] && [ "${1:-}" = --yes ] || die 'Uninstall permanently deletes all KND data. Confirm: kndctl uninstall --yes'
+    owned || die 'Unknown work directory; refusing removal'
+    operation_lock
+    touch "$UNINSTALL" || die 'Cannot request uninstall'
+    if [ -f "$BASE/lan.json" ] && [ -f /opt/etc/init.d/S99knd ]; then
+        sh /opt/etc/init.d/S99knd stop || die 'Cannot stop KND web service; retry uninstall'
+    fi
+    if running && [ -d "$WORK" ]; then
+        touch "$WORK/stop.request" || die 'Cannot stop capture'
+    fi
+    i=0
+    while running && [ "$i" -lt 120 ]; do sleep 1; i=$((i+1)); done
+    ! running || die 'KND worker still running; retry uninstall. No data removed.'
+    orphan_captures || die 'A KND capture could not be stopped; retry uninstall.'
+    if [ -f "$BASE/lan.json" ]; then
+        rm -f /opt/etc/init.d/S99knd /opt/bin/knd-web || die 'Cannot remove KND web service'
+    fi
+    rm -rf "$BASE" && rm -f "$BIN" || die 'Removal failed'
+    echo 'Keenetic Network Diagnostic and all its local data removed.'
+}
+
 root
 case "${1:-install}" in
     install) install ;;
@@ -362,7 +434,9 @@ case "${1:-install}" in
             mark) shift; mark_cmd "$@" ;;
             stop) stop_cmd ;;
             uninstall) shift; uninstall_cmd "$@" ;;
+            password) operation_lock; [ ! -f "$UNINSTALL" ] || die 'Uninstall in progress'; password_input set-password && sh /opt/etc/init.d/S99knd restart ;;
+            _setup-lan) shift; password_input setup-lan "$@" ;;
             _run) shift; settings "$@"; [ -f "$BASE/active" ] && [ -d "$RING" ] && ! running || die "Worker already running or not initialized"; run_worker; ret=$?; rm -f "$BASE/active" "$BASE/finalizing" "$BASE/worker.pid"; exit "$ret" ;;
-            *) die 'Usage: kndctl start|status|mark [restart|recovered]|stop|uninstall --yes' ;;
+            *) die 'Usage: kndctl start|status|mark [restart|recovered]|stop|password|uninstall --yes' ;;
         esac ;;
 esac

@@ -4,10 +4,8 @@ package main
 import (
  "bufio"
  "context"
- "crypto/rand"
  "crypto/subtle"
  "embed"
- "encoding/hex"
  "encoding/json"
  "errors"
  "flag"
@@ -33,6 +31,7 @@ type dashboard struct {
  base, cli, secret, host string
  commands sync.Mutex
  lan *net.IPNet
+ verifier *passwordVerifier
 }
 type action struct {
  Action string `json:"action"`
@@ -88,7 +87,11 @@ func (d *dashboard) secure(next http.Handler) http.Handler {
    scheme="https"
   } else if !peer.IsLoopback() {http.Error(w,"Forbidden",http.StatusForbidden);return}
   u,p,ok:=r.BasicAuth()
-  if !ok || u!="knd" || subtle.ConstantTimeCompare([]byte(p),[]byte(d.secret))!=1 {
+  valid:=false
+  if ok && u=="knd" {
+   if d.verifier!=nil {valid=d.verifier.verify(p)} else {valid=subtle.ConstantTimeCompare([]byte(p),[]byte(d.secret))==1}
+  }
+  if !valid {
    w.Header().Set("WWW-Authenticate",`Basic realm="KND", charset="UTF-8"`);http.Error(w,"Unauthorized",http.StatusUnauthorized);return
   }
   if r.Method!="GET" && r.Method!="HEAD" {
@@ -164,24 +167,18 @@ func (d *dashboard) handler() http.Handler{
  mux.Handle("/",http.FileServer(http.FS(sub)))
  return d.secure(mux)
 }
-func createToken(path string) error{
- b:=make([]byte,24);if _,err:=rand.Read(b);err!=nil{return err}
- f,err:=os.OpenFile(path,os.O_WRONLY|os.O_CREATE|os.O_EXCL,0600);if err!=nil{return err}
- _,err=fmt.Fprintln(f,hex.EncodeToString(b));closeErr:=f.Close()
- if err!=nil{return err};return closeErr
-}
 func main(){
  const base="/opt/knd"
- tokenPath:=filepath.Join(base,"web-token")
  if len(os.Args)>1&&os.Args[1]=="setup-lan"{
   if err:=setupLAN(base,os.Args[2:]);err!=nil{log.Fatal(err)};return
  }
  if len(os.Args)>1&&os.Args[1]=="serve-lan"{
   if err:=serveLAN(base);err!=nil{log.Fatal(err)};return
  }
- if len(os.Args)>1&&os.Args[1]=="init-token"{
-  if err:=createToken(tokenPath);err!=nil{log.Fatal(err)}
-  fmt.Println("Password created in /opt/knd/web-token; username knd");return
+ if len(os.Args)>1&&os.Args[1]=="set-password"{
+  p,e:=readPassword(os.Stdin);if e!=nil{log.Fatal(e)}
+  if e=storePassword(base,p,true);e!=nil{log.Fatal(e)}
+  fmt.Println("Password updated.");return
  }
  flagSet:=flag.NewFlagSet("serve",flag.ExitOnError)
  address:=flagSet.String("listen","127.0.0.1:8088","loopback only")
@@ -189,10 +186,8 @@ func main(){
  _=flagSet.Parse(args)
  ip,_,err:=net.SplitHostPort(*address)
  if err!=nil||ip!="127.0.0.1"{log.Fatal("only 127.0.0.1 is allowed; use SSH forwarding")}
- st,err:=os.Lstat(tokenPath);if err!=nil||!st.Mode().IsRegular()||st.Mode().Perm()&0077!=0{log.Fatal("run knd-web init-token; file must be private")}
- b,err:=os.ReadFile(tokenPath);if err!=nil{log.Fatal(err)}
- secret:=strings.TrimSpace(string(b));decoded,err:=hex.DecodeString(secret);if err!=nil||len(decoded)!=24{log.Fatal("Invalid web-token")}
- d:=&dashboard{base:base,cli:"/opt/bin/kndctl",secret:secret,host:*address}
+ verifier,e:=loadPassword(base);if e!=nil{log.Fatal(e)}
+ d:=&dashboard{base:base,cli:"/opt/bin/kndctl",verifier:verifier,host:*address}
  srv:=&http.Server{Addr:*address,Handler:d.handler(),ReadHeaderTimeout:5*time.Second,ReadTimeout:12*time.Second,WriteTimeout:120*time.Second,IdleTimeout:30*time.Second,MaxHeaderBytes:8192}
  log.Print("KND listening on loopback; SSH tunnel required")
  log.Fatal(srv.ListenAndServe())

@@ -32,10 +32,8 @@ sh ./kndctl.sh install
 created=1
 cp knd-web /opt/bin/knd-web
 chmod 700 /opt/bin/knd-web
-/opt/bin/knd-web setup-lan "$@"
+/opt/bin/kndctl _setup-lan "$@"
 cp S99knd /opt/etc/init.d/S99knd
 chmod 700 /opt/etc/init.d/S99knd
 sh /opt/etc/init.d/S99knd start
-printf '\nPassword: '
-cat /opt/knd/web-token
-printf '\nOnly the web panel starts automatically. Capture is OFF.\nUninstall: kndctl uninstall --yes (deletes KND data)\n'
+printf '\nOnly the web panel starts automatically. Capture is OFF.\nChange password: kndctl password\nUninstall: kndctl uninstall --yes (stops capture and deletes all KND data)\n'
