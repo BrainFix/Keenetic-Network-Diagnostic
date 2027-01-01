@@ -1,6 +1,6 @@
 # Test status — 1.1.0-dev.5
 
-Repeated incident marks: one preserved pre-incident window, numbered timestamps, no automatic post-mark timer; web status shows count and most recent mark. Local shell/JavaScript syntax and simulated core/network/UI regressions; ARM64 build and Go tests are verified by development CI. Real Keenetic verification pending. No official release.
+Repeated incident marks: one preserved pre-incident window, numbered timestamps, no automatic post-mark timer; web status shows count and most recent mark. PASS: local shell/JavaScript syntax and simulated core/network/UI regressions. [Development CI](https://github.com/BrainFix/Keenetic-Network-Diagnostic/actions/runs/53194663516) passed Go tests/vet, shell syntax, simulated rotation/numbered concurrent marks/manual stop/archive/uninstall, network and UI regressions, ARM64 cross-build and installer validation. [Publication](https://github.com/BrainFix/Keenetic-Network-Diagnostic/actions/runs/53194847503) verified the built artifact and public download; [test distribution](https://github.com/BrainFix/Keenetic-Network-Diagnostic/tree/18ee0a67d952ffdcb3c670018e8133c2fbc3ceff/1.1.0-dev.5). Real Keenetic verification pending. No official release.
 
 ## Previous version
 
