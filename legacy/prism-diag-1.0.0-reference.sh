@@ -1,0 +1,345 @@
+#!/bin/sh
+# Anonymized historical reference; do not install.
+# Prism Diagnostic 1.0.0 - Keenetic Peak / Entware / BusyBox ash
+# No network configuration changes. All API requests are read-only.
+set -u
+umask 077
+PATH=/opt/bin:/opt/sbin:/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+BASE=/opt/prism-diag
+BIN=/opt/bin/prism-diag
+TV=192.0.2.10
+MAC=02:00:00:00:00:01
+LAN=br0
+WAN=eth3
+API=http://127.0.0.1:9090
+VERSION=1.0.0
+SEG=30
+POST=180
+# du -k is allocated KiB. Reserve space for active segment + archive.
+BUDGET=92160
+WORK="$BASE/session"
+RING="$WORK/segments"
+ARCH="$BASE/prism-incident.tar.gz"
+TAG="$BASE/.prism-diagnostic"
+err() { printf '%s\n' "$*" >&2; }
+die() { err "$*"; exit 1; }
+stamp() { date '+%Y-%m-%dT%H:%M:%S%z'; }
+mono() { awk '{print int($1)}' /proc/uptime; }
+sizek() { du -sk "$1" | awk 'NR==1 {print $1}'; }
+starttime() { sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'; }
+running() {
+    [ -r "$BASE/worker.pid" ] && [ -r "$BASE/active" ] || return 1
+    [ "$(cat "$BASE/active")" = "$(cat /proc/sys/kernel/random/boot_id)" ] || return 1
+    read -r p st < "$BASE/worker.pid" || return 1
+    case "$p" in ''|*[!0-9]*) return 1;; esac
+    [ "$p" -gt 1 ] && [ -n "$st" ] && [ "$(starttime "$p")" = "$st" ] &&
+      kill -0 "$p" 2>/dev/null && [ "$(sed 's/^.*) //' "/proc/$p/stat" 2>/dev/null | awk '{print $1}')" != Z ]
+}
+owned() { [ -d "$BASE" ] && [ ! -L "$BASE" ] && [ -f "$TAG" ] && [ "$(cat "$TAG")" = 'Prism Diagnostic 1' ]; }
+root() { [ "$(id -u)" = 0 ] || die 'Run as root.'; }
+need() { for c in "$@"; do command -v "$c" >/dev/null 2>&1 || die "Missing: $c"; done; }
+preflight() {
+    need tcpdump curl jq ip iptables netstat awk sed grep tar gzip du df nohup nice mktemp
+    [ -r /proc/sys/kernel/random/boot_id ] || die 'Kernel boot ID unavailable'
+    [ -r /proc/net/nf_conntrack ] || die 'conntrack unavailable'
+    ip link show dev "$LAN" >/dev/null 2>&1 && ip link show dev "$WAN" >/dev/null 2>&1 || die 'Interface missing'
+    tcpdump -i "$LAN" -d "host $TV or ether host $MAC" >/dev/null 2>&1 || die 'LAN filter invalid'
+    tcpdump -i "$WAN" -d 'tcp or udp or icmp or icmp6' >/dev/null 2>&1 || die 'WAN filter invalid'
+    curl -fsS --noproxy '*' --max-time 3 "$API/version" | jq -e '.version | type=="string"' >/dev/null || die 'Mihomo API unavailable'
+    curl -fsS --noproxy '*' --max-time 3 --max-filesize 2097152 "$API/connections" |
+      jq -e 'has("connections") and (.connections == null or (.connections|type=="array"))' >/dev/null || die 'Mihomo connections schema unavailable'
+    free_k=$(df -k "$BASE" | awk 'END {print $4}')
+    case "$free_k" in ''|*[!0-9]*) die 'Cannot read disk space';; esac
+    [ "$free_k" -ge 524288 ] || die 'Need 512 MiB free on Entware'
+}
+install() {
+    root
+    [ -d /opt/bin ] || die 'Entware /opt/bin missing'
+    [ ! -e "$BIN" ] && [ ! -L "$BIN" ] || die "$BIN already exists; refusing overwrite"
+    [ ! -e "$BASE" ] && [ ! -L "$BASE" ] || die "$BASE already exists; refusing overwrite"
+    mkdir -m 700 "$BASE" || die 'Cannot create work directory'
+    printf '%s\n' 'Prism Diagnostic 1' > "$TAG" || die 'Cannot write marker'
+    if ! preflight_sub; then
+        rm -f "$TAG"; rmdir "$BASE"; die 'Preflight failed; installation cancelled'
+    fi
+    tmp=$(mktemp /opt/bin/.prism-diag.XXXXXX) || die 'mktemp failed'
+    if ! cp "$0" "$tmp" || ! chmod 700 "$tmp" || ! mv "$tmp" "$BIN"; then
+        rm -f "$tmp" "$TAG"; rmdir "$BASE"; die 'Installation failed'
+    fi
+    printf 'Installed Prism Diagnostic %s: %s\nRun: %s start\n' "$VERSION" "$BIN" "$BIN"
+}
+preflight_sub() ( preflight )
+event() {
+    # Bounds event file even under repeated user marks.
+    ( ulimit -f 128; printf '%s uptime=%s %s\n' "$(stamp)" "$(mono)" "$*" >> "$WORK/events.log" ) 2>/dev/null
+}
+health() {
+    awk '/^MemAvailable:/{print $2; found=1} END{if(!found) print 0}' /proc/meminfo
+}
+baseline() {
+    printf 'Prism Diagnostic %s\nTV=%s MAC=%s LAN=%s WAN=%s\n' "$VERSION" "$TV" "$MAC" "$LAN" "$WAN"
+    stamp; uname -a; tcpdump --version; curl -fsS --noproxy '*' --max-time 3 "$API/version"; echo
+    ip addr show dev "$LAN"; ip addr show dev "$WAN"
+    ip rule show; ip route show table all
+    for f in /proc/sys/net/netfilter/nf_conntrack_fastnat /proc/sys/net/netfilter/nf_conntrack_fastroute /proc/sys/net/netfilter/nf_conntrack_tcp_timeout_established /proc/sys/net/netfilter/nf_conntrack_udp_timeout /proc/sys/net/netfilter/nf_conntrack_udp_timeout_stream; do
+        printf '%s=' "$f"; cat "$f" 2>/dev/null
+    done
+    iptables -t nat -nvxL xkeen; iptables -t mangle -nvxL xkeen
+}
+sample() (
+    # A per-file kernel limit bounds text logs and temporary API response.
+    ulimit -f 1024 || exit 1
+    ts=$(stamp)
+    tmp="$d/api.tmp"
+    if (ulimit -f 2048; exec curl -fsS --noproxy '*' --max-time 2 --max-filesize 2097152 "$API/connections" -o "$tmp") 2>/dev/null; then
+        if ! jq -ce --arg tv "$TV" --arg ts "$ts" '
+          if has("connections") and (.connections==null or (.connections|type=="array")) then
+          {time:$ts,connections:[(.connections // [])[] | select(.metadata.sourceIP==$tv or .metadata.sourceIP==("::ffff:"+$tv)) |
+             {id,start,upload,download,chains,rule,rulePayload,metadata:{network:.metadata.network,type:.metadata.type,sourceIP:.metadata.sourceIP,sourcePort:.metadata.sourcePort,destinationIP:.metadata.destinationIP,destinationPort:.metadata.destinationPort,host:.metadata.host,dnsMode:.metadata.dnsMode,remoteDestination:.metadata.remoteDestination}}]}
+          else error("unexpected schema") end' "$tmp" >> "$d/mihomo.jsonl" 2>/dev/null; then
+            printf '%s API_JSON_ERROR\n' "$ts" >> "$d/sample-errors.log"
+        fi
+    else
+        printf '%s API_REQUEST_ERROR\n' "$ts" >> "$d/sample-errors.log"
+    fi
+    rm -f "$tmp"
+    { printf '\n=== %s ===\n' "$ts"
+      awk -v ip="$TV" -v mac="$MAC" '{for(i=1;i<=NF;i++) if($i=="src="ip || $i=="dst="ip || tolower($i)=="mac="mac){print;break}}' /proc/net/nf_conntrack
+    } >> "$d/conntrack.log"
+)
+resources() (
+    ulimit -f 1024 || exit 1
+    {
+        printf '\n=== %s uptime=%s ===\n' "$(stamp)" "$(mono)"
+        head -n 1 /proc/stat
+        grep -E '^(MemAvailable|MemFree|SwapFree):' /proc/meminfo
+        cat /proc/loadavg
+        printf 'conntrack_count='; cat /proc/sys/net/netfilter/nf_conntrack_count
+        printf 'conntrack_max='; cat /proc/sys/net/netfilter/nf_conntrack_max
+        ip -s link show dev "$LAN"; ip -s link show dev "$WAN"
+        ip rule show; ip route show table all
+        iptables -t nat -nvxL xkeen; iptables -t mangle -nvxL xkeen
+        # Router-side Mihomo sockets: may include unrelated connections.
+        netstat -ntp 2>/dev/null | awk '/mihomo/'
+        grep '^Tcp:' /proc/net/snmp
+    } >> "$d/resources.log" 2>&1
+)
+oldest() {
+    for s in "$RING"/seg-*; do [ -d "$s" ] && { printf '%s\n' "$s"; return; }; done
+}
+prune() {
+    # Retain up to 11 completed 30s segments plus the active segment.
+    while [ ! -f "$WORK/mark.first" ]; do
+        count=0
+        for s in "$RING"/seg-*; do [ -d "$s" ] && count=$((count+1)); done
+        k=$(sizek "$WORK")
+        [ -n "$k" ] || return 1
+        [ "$count" -le 11 ] && [ "$k" -lt "$BUDGET" ] && return 0
+        s=$(oldest); [ -n "$s" ] || return 1
+        [ ! -f "$WORK/mark.first" ] || return 0
+        if [ "$count" -gt 11 ]; then
+            rm -rf "$s" || return 1
+        else
+            # Preserve text history preferentially; discard oldest WAN PCAP
+            # first, then oldest LAN PCAP if the raw data budget requires it.
+            victim=
+            for f in "$RING"/seg-*/wan.pcap "$RING"/seg-*/lan.pcap; do
+                if [ -f "$f" ]; then victim=$f; break; fi
+            done
+            [ ! -f "$WORK/mark.first" ] || return 0
+            if [ -n "$victim" ]; then
+                event "PCAP_HISTORY_SHORTENED_DISK file=${victim#"$RING"/}"
+                rm -f "$victim" || return 1
+            else
+                event "TEXT_HISTORY_SHORTENED_DISK oldest=${s##*/}"
+                rm -rf "$s" || return 1
+            fi
+        fi
+    done
+}
+finish_caps() {
+    for q in ${lp:-} ${wp:-}; do kill -TERM "$q" 2>/dev/null || :; done
+    if [ -n "${lp:-}" ]; then wait "$lp"; rc=$?; printf 'LAN exit=%s\n' "$rc" >> "$d/capture-status.log"; fi
+    if [ -n "${wp:-}" ]; then wait "$wp"; rc=$?; printf 'WAN exit=%s\n' "$rc" >> "$d/capture-status.log"; fi
+    lp=; wp=
+}
+archive() {
+    # Never package temporary unfiltered API payloads (including reboot recovery).
+    for f in "$RING"/seg-*/api.tmp; do
+        [ ! -f "$f" ] || rm -f "$f" || return 1
+    done
+    # Raw <= ~115 MiB in ordinary bounded operation; check before duplicating.
+    k=$(sizek "$WORK")
+    case "$k" in ''|*[!0-9]*) err 'Cannot measure session'; return 1;; esac
+    [ "$k" -lt 120000 ] || { err 'Raw data retained: too large to archive under 256 MB limit.'; return 1; }
+    [ ! -e "$ARCH" ] || { err 'Archive already exists; raw retained.'; return 1; }
+    rm -f "$BASE/.archive.partial"
+    if (ulimit -f 240000; nice -n 10 tar -czf "$BASE/.archive.partial" -C "$BASE" session) &&
+        gzip -t "$BASE/.archive.partial" &&
+        mv "$BASE/.archive.partial" "$ARCH"; then
+        [ ! -f "$WORK/result.txt" ] || cp "$WORK/result.txt" "$BASE/last-result.txt"
+        rm -rf "$WORK"
+        return 0
+    fi
+    rm -f "$BASE/.archive.partial"
+    err 'Archive failed; raw data retained.'
+    return 1
+}
+run_worker() {
+    lp=; wp=; d=
+    # HUP ignored by nohup; TERM requests graceful stop.
+    trap 'touch "$WORK/stop.request"' TERM INT
+    printf '%s %s\n' "$$" "$(starttime "$$")" > "$BASE/worker.pid"
+    (ulimit -f 1024; baseline > "$WORK/baseline.log" 2>&1)
+    event "START version=$VERSION"
+    n=0; reason=STOP_REQUEST; cpu_high=0; prev_total=0; prev_idle=0
+    while [ ! -f "$WORK/stop.request" ]; do
+        if [ -f "$WORK/mark.first" ]; then
+            m=$(cat "$WORK/mark.first")
+            case "$m" in ''|*[!0-9]*) m=$(mono);; esac
+            [ "$(( $(mono)-m ))" -lt "$POST" ] || { reason=POST_WINDOW_COMPLETE; break; }
+            [ "$(sizek "$WORK")" -lt "$BUDGET" ] || { reason=MARKED_STORAGE_LIMIT; break; }
+        else
+            prune || { reason=PRUNE_FAILED; break; }
+        fi
+        n=$((n+1)); d="$RING/seg-$(printf '%08d' "$n")"
+        mkdir "$d" || { reason=MKDIR_FAILED; break; }
+        begin=$(mono); printf '%s uptime=%s\n' "$(stamp)" "$begin" > "$d/start.txt"
+        (ulimit -f 8192 && exec tcpdump -i "$LAN" -p -nn -s 160 -B 1024 -w "$d/lan.pcap" "host $TV or ether host $MAC") > "$d/lan.stderr" 2>&1 & lp=$!
+        (ulimit -f 8192 && exec tcpdump -i "$WAN" -p -nn -s 96 -B 1024 -w "$d/wan.pcap" 'tcp or udp or icmp or icmp6') > "$d/wan.stderr" 2>&1 & wp=$!
+        next=0; lanwarn=0; wanwarn=0
+        while [ "$(( $(mono)-begin ))" -lt "$SEG" ]; do
+            [ ! -f "$WORK/stop.request" ] || break
+            if [ -f "$WORK/mark.first" ]; then
+                m=$(cat "$WORK/mark.first")
+                case "$m" in ''|*[!0-9]*) m=$(mono);; esac
+                if [ "$(( $(mono)-m ))" -ge "$POST" ]; then reason=POST_WINDOW_COMPLETE; touch "$WORK/stop.request"; break; fi
+            fi
+            sample || event "SAMPLE_FAILED segment=$n"
+            t=$(mono)
+            if [ "$t" -ge "$next" ]; then
+                resources || event "RESOURCE_SAMPLE_FAILED segment=$n"
+                next=$((t+10))
+                mem=$(health)
+                disk=$(df -k "$BASE" | awk 'END{print $4}')
+                if [ "$mem" -gt 0 ] && [ "$mem" -lt 32768 ]; then reason=LOW_MEMORY; touch "$WORK/stop.request"; break; fi
+                if [ "${disk:-0}" -lt 262144 ]; then reason=LOW_DISK; touch "$WORK/stop.request"; break; fi
+                set -- $(awk '/^cpu /{printf "%.0f %.0f\n",$2+$3+$4+$5+$6+$7+$8+$9,$5+$6;exit}' /proc/stat)
+                if [ "$#" -eq 2 ]; then
+                    total=$1; idle=$2
+                    if [ "$prev_total" -gt 0 ] && [ "$total" -gt "$prev_total" ]; then
+                        busy=$((100-100*(idle-prev_idle)/(total-prev_total)))
+                        if [ "$busy" -ge 95 ]; then cpu_high=$((cpu_high+1)); else cpu_high=0; fi
+                        if [ "$cpu_high" -ge 3 ]; then reason=HIGH_CPU; touch "$WORK/stop.request"; break; fi
+                    fi
+                    prev_total=$total; prev_idle=$idle
+                fi
+            fi
+            if ! kill -0 "$lp" 2>/dev/null && [ "$lanwarn" -eq 0 ]; then event "LAN_CAPTURE_EXIT segment=$n (check stderr/size; possible gap)"; lanwarn=1; fi
+            if ! kill -0 "$wp" 2>/dev/null && [ "$wanwarn" -eq 0 ]; then event "WAN_CAPTURE_EXIT segment=$n (check stderr/size; possible gap)"; wanwarn=1; fi
+            # Reaching the file-size cap must not terminate connection monitoring.
+            # If neither capture could even create a PCAP, abort instead.
+            if [ "$lanwarn" -eq 1 ] && [ "$wanwarn" -eq 1 ] &&
+                [ ! -s "$d/lan.pcap" ] && [ ! -s "$d/wan.pcap" ]; then
+                reason=BOTH_CAPTURES_FAILED; touch "$WORK/stop.request"; break
+            fi
+            sleep 2
+        done
+        finish_caps
+        printf '%s uptime=%s\n' "$(stamp)" "$(mono)" > "$d/end.txt"
+        # Failure at the size cap is a recorded gap, not evidence of packet loss.
+        if [ -f "$WORK/mark.first" ] && [ "$(sizek "$WORK")" -ge "$BUDGET" ]; then reason=MARKED_STORAGE_LIMIT; break; fi
+    done
+    event "END reason=$reason"
+    printf '%s\n' "$reason" > "$WORK/result.txt"
+    touch "$BASE/finalizing"
+    # Keep a separate lock flag during finalization, including archive creation.
+    archive
+}
+start_cmd() {
+    preflight
+    [ ! -e "$ARCH" ] && [ ! -e "$BASE/.archive.partial" ] || die "Copy/remove previous archive first: $ARCH"
+    [ ! -f "$BASE/active" ] || die 'Active or interrupted session; use status.'
+    mkdir -m 700 "$WORK" 2>/dev/null || die 'Session exists: use status; preserve raw data before retrying.'
+    mkdir "$RING" || die 'Cannot create segments'
+    rm -f "$BASE/last-result.txt"
+    # Archive finalization lock lives outside session.
+    cat /proc/sys/kernel/random/boot_id > "$BASE/active" || die 'Cannot create active flag'
+    nohup nice -n 10 "$BIN" _run </dev/null >/dev/null 2>&1 &
+    i=0
+    while [ "$i" -lt 5 ]; do
+        running && { echo 'Recording started. Play video normally; wait 5 minutes if possible.'; return 0; }
+        sleep 1; i=$((i+1))
+    done
+    die 'Worker did not confirm startup; inspect status.'
+}
+status_cmd() {
+    printf 'Prism Diagnostic %s\n' "$VERSION"
+    if running; then if [ -f "$BASE/finalizing" ]; then echo "Finalizing: PID $p"; else echo "Recording: PID $p"; fi; elif [ -f "$BASE/active" ]; then echo 'Finalizing or stale active flag (see README)'; else echo 'Not recording'; fi
+    if [ -d "$WORK" ]; then
+        printf 'Raw KiB: '; sizek "$WORK"
+        s=$(oldest); if [ -n "$s" ]; then printf 'Oldest retained: '; cat "$s/start.txt"; fi
+        [ ! -f "$WORK/mark.first" ] || echo 'Incident marked; history frozen.'
+        tail -n 8 "$WORK/events.log" 2>/dev/null || :
+        [ ! -f "$WORK/result.txt" ] || cat "$WORK/result.txt"
+    fi
+    [ ! -f "$ARCH" ] || ls -lh "$ARCH"
+    [ ! -f "$BASE/last-result.txt" ] || { printf 'Last stop reason: '; cat "$BASE/last-result.txt"; }
+    printf 'Available RAM KiB: '; health
+    df -h "$BASE"
+}
+mark_cmd() {
+    running && [ ! -f "$BASE/finalizing" ] || die 'Not recording.'
+    [ "$#" -le 1 ] || die 'Usage: mark [restart|recovered]'
+    label=${1:-incident}
+    case "$label" in incident|restart|recovered) :;; *) die 'Use mark, mark restart, or mark recovered';; esac
+    if [ "$label" = incident ]; then
+        (set -C; mono > "$WORK/mark.first") 2>/dev/null || { echo 'Incident already marked'; return; }
+    else
+        [ -f "$WORK/mark.first" ] || die 'Mark incident first.'
+    fi
+    event "MARK $label" || die 'Cannot write event'
+    echo "Marked: $label at $(stamp)"
+}
+stop_cmd() {
+    if running && [ ! -f "$BASE/finalizing" ]; then touch "$WORK/stop.request" || die 'Cannot request stop'; fi
+    if [ -f "$BASE/active" ] && ! running && [ -s "$BASE/active" ] &&
+      [ "$(cat "$BASE/active")" != "$(cat /proc/sys/kernel/random/boot_id)" ]; then
+        rm -f "$BASE/active" "$BASE/finalizing" "$BASE/worker.pid" "$BASE/.archive.partial"
+        if [ -d "$WORK" ]; then
+            event "INTERRUPTED_BY_REBOOT"
+            printf '%s\n' INTERRUPTED_BY_REBOOT > "$WORK/result.txt"
+        fi
+    fi
+    i=0
+    while [ -f "$BASE/active" ] && [ "$i" -lt 90 ]; do sleep 1; i=$((i+1)); done
+    [ ! -f "$BASE/active" ] || die 'Worker still finalizing or interrupted; use status. Do not delete raw files.'
+    if [ -f "$ARCH" ]; then
+        echo "Archive: $ARCH"
+        [ ! -f "$BASE/last-result.txt" ] || { printf 'Stop reason: '; cat "$BASE/last-result.txt"; }
+    elif [ -d "$WORK" ]; then archive && echo "Archive: $ARCH" || die 'Archive failed; raw retained.'
+    else echo 'No recording.'; fi
+}
+uninstall_cmd() {
+    [ "${1:-}" = --yes ] || die 'Uninstall deletes all diagnostic data. Confirm: prism-diag uninstall --yes'
+    ! running && [ ! -f "$BASE/active" ] || die 'Stop recording first; do not remove an active session'
+    owned || die 'Unknown work directory; refusing removal'
+    rm -rf "$BASE" && rm -f "$BIN" || die 'Removal failed'
+    echo 'Prism Diagnostic removed.'
+}
+root
+case "${1:-install}" in
+    install) install ;;
+    *)
+        owned || die 'Work directory is not recognized. Install first.'
+        case "$1" in
+            start) start_cmd ;;
+            status) status_cmd ;;
+            mark) shift; mark_cmd "$@" ;;
+            stop) stop_cmd ;;
+            uninstall) shift; uninstall_cmd "$@" ;;
+            _run) [ -f "$BASE/active" ] && [ -d "$RING" ] && ! running || die "Worker already running or not initialized"; run_worker; ret=$?; rm -f "$BASE/active" "$BASE/finalizing" "$BASE/worker.pid"; exit "$ret" ;;
+            *) die 'Usage: prism-diag start|status|mark [restart|recovered]|stop|uninstall --yes' ;;
+        esac ;;
+esac
