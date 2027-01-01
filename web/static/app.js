@@ -1,13 +1,12 @@
 'use strict';
 const $=id=>document.getElementById(id);
 let busy=false, latest=null;
-const buttons=['startButton','mark','restart','recovered','stop'];
+let netRequest=0;
+function scopeValue(){return $('scope').value==='manual'?$('manualIP').value.trim():$('scope').value}
 function renderAccess(){
  const active=latest?.active===true, marked=latest?.output?.includes('Incident marked')===true;
  $('startButton').disabled=busy||!latest||active||latest.raw||latest.archive;
  $('mark').disabled=busy||!active||marked;
- $('restart').disabled=busy||!active||!marked;
- $('recovered').disabled=busy||!active||!marked;
  $('stop').disabled=busy||!(active||latest?.raw);
  const downloadable=latest?.archive===true&&!busy;
  $('deleteArchive').disabled=!downloadable;
@@ -33,8 +32,39 @@ async function act(action,extra={}){
  try{const r=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json','X-KND-Action':'1'},body:JSON.stringify({action,...extra})});const j=await r.json();$('message').textContent=j.output||j.error||'Ошибка';}catch(e){$('message').textContent=String(e)}
  finally{busy=false;await status();await connections()}
 }
-$('start').addEventListener('submit',e=>{e.preventDefault();act('start',{scope:$('scope').value.trim(),depth:Number($('depth').value),lan:$('lan').value.trim(),wan:$('wan').value.trim(),pcap:$('pcap').checked})});
-for(const k of ['mark','restart','recovered','stop'])$(k).addEventListener('click',()=>act(k));
+$('start').addEventListener('submit',e=>{e.preventDefault();act('start',{scope:scopeValue(),depth:Number($('depth').value),lan:$('lan').value.trim()||'auto',wan:$('wan').value.trim()||'auto',pcap:$('pcap').checked})});
+for(const k of ['mark','stop'])$(k).addEventListener('click',()=>act(k));
 $('download').addEventListener('click',e=>{if($('download').getAttribute('aria-disabled')==='true')e.preventDefault()});
 $('deleteArchive').addEventListener('click',()=>{if(confirm('Архив уже скачан? Удалить его с маршрутизатора без возможности восстановления?'))act('delete-archive')});
-renderAccess();status();connections();setInterval(()=>{if(!busy){status();connections()}},5000);
+async function refreshDevices(){
+ $('refreshDevices').disabled=true;
+ try{
+  const r=await fetch('/api/devices',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);const j=await r.json();
+  const old=$('scope').value;const sel=$('scope');sel.replaceChildren(new Option('Вся сеть','all'));
+  for(const d of j.devices||[]){const caption=d.name?d.name+' — '+d.ip:d.ip;sel.append(new Option(caption,d.ip))}
+  sel.append(new Option('Ввести IPv4 вручную','manual'));
+  if([...sel.options].some(o=>o.value===old))sel.value=old;
+  else if(old!=='all'&&old!=='manual'){sel.value='manual';$('manualIP').value=old}
+  $('deviceNote').textContent=(j.devices||[]).length?'Обнаружено устройств: '+j.devices.length+' · '+j.source:'Устройства не обнаружены. Можно ввести IPv4 вручную.';
+ }catch(e){$('deviceNote').textContent='Список недоступен. Можно ввести IPv4 вручную.'}
+ finally{$('refreshDevices').disabled=false;scopeChanged()}
+}
+async function refreshInterfaces(){
+ const id=++netRequest,scope=scopeValue();
+ if(!scope){$('netInfo').textContent='Укажи IPv4, чтобы определить LAN';return}
+ $('netInfo').textContent='Определение интерфейсов…';
+ try{
+  const r=await fetch('/api/interfaces?scope='+encodeURIComponent(scope),{cache:'no-store'});const j=await r.json();
+  if(id!==netRequest)return;
+  $('netInfo').textContent=r.ok?'LAN: '+j.lan+' · WAN: '+j.wan+' (авто)':'Автоопределение не удалось. При необходимости укажи интерфейсы вручную.';
+ }catch(e){if(id===netRequest)$('netInfo').textContent='Не удалось определить интерфейсы.'}
+}
+function scopeChanged(){
+ $('manualScope').hidden=$('scope').value!=='manual';
+ $('manualIP').required=$('scope').value==='manual';
+ refreshInterfaces()
+}
+$('scope').addEventListener('change',scopeChanged);
+$('manualIP').addEventListener('change',refreshInterfaces);
+$('refreshDevices').addEventListener('click',refreshDevices);
+renderAccess();status();connections();refreshDevices();setInterval(()=>{if(!busy){status();connections()}},5000);

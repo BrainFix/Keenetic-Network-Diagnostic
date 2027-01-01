@@ -17,6 +17,7 @@ jobs:
       - run: go test ./... && go vet ./...
       - run: sh -n core/kndctl.sh && sh -n install.sh && sh -n service/S99knd
       - run: python3 tests/core_test.py
+      - run: python3 tests/network_test.py
       - run: node --check web/static/app.js
       - name: Build ARM64 test installer
         run: |
@@ -25,13 +26,13 @@ jobs:
           cp core/kndctl.sh package/
           cp install.sh service/S99knd package/
           (cd package && sha256sum knd-web kndctl.sh install.sh S99knd > SHA256SUMS)
-          python3 scripts/make_installer.py package artifact/knd-install-1.1.0-dev.3.sh
-          sh -n artifact/knd-install-1.1.0-dev.3.sh
-          python3 tests/check_installer.py package artifact/knd-install-1.1.0-dev.3.sh
+          python3 scripts/make_installer.py package artifact/knd-install-1.1.0-dev.4.sh
+          sh -n artifact/knd-install-1.1.0-dev.4.sh
+          python3 tests/check_installer.py package artifact/knd-install-1.1.0-dev.4.sh
           cp README.md artifact/
-          (cd artifact && sha256sum knd-install-1.1.0-dev.3.sh > SHA256SUMS)
+          (cd artifact && sha256sum knd-install-1.1.0-dev.4.sh > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
-          name: KND-1.1.0-dev.3-linux-arm64
+          name: KND-1.1.0-dev.4-linux-arm64
           path: artifact/
           retention-days: 7

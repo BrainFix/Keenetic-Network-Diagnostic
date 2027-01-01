@@ -1,5 +1,5 @@
 #!/bin/sh
-# Keenetic Network Diagnostic 1.1.0-dev.3 - Entware / BusyBox ash
+# Keenetic Network Diagnostic 1.1.0-dev.4 - Entware / BusyBox ash
 # No network configuration changes. All API requests are read-only.
 set -u
 umask 077
@@ -14,9 +14,8 @@ POLL=5
 LAN=br0
 WAN=eth3
 API=http://127.0.0.1:9090
-VERSION=1.1.0-dev.3
+VERSION=1.1.0-dev.4
 SEG=30
-POST=180
 # du -k is allocated KiB. Reserve space for active segment + archive.
 BUDGET=92160
 WORK="$BASE/session"
@@ -75,21 +74,56 @@ password_input() (
 )
 root() { [ "$(id -u)" = 0 ] || die 'Run as root.'; }
 need() { for c in "$@"; do command -v "$c" >/dev/null 2>&1 || die "Missing: $c"; done; }
+valid_ifname() { case "$1" in ''|*[!a-zA-Z0-9._-]*) return 1;; esac; [ "${#1}" -le 15 ]; }
+auto_wan() {
+    # Use the lowest-metric IPv4 default in the main routing table.
+    # No probes, route modifications, or guessing an ambiguous multipath route.
+    ip route show | awk '
+      $1=="default" {
+        dev="";metric=0;nd=0
+        for(i=1;i<=NF;i++){if($i=="dev"&&i<NF){dev=$(i+1);nd++} if($i=="metric"&&i<NF)metric=$(i+1)+0}
+        if(nd!=1)dev=""
+        if(!found||metric<best){found=1;best=metric;chosen=dev;ambiguous=(dev=="")}
+        else if(metric==best&&dev!=chosen)ambiguous=1
+      }
+      END{if(found&&!ambiguous&&chosen!="")print chosen;else exit 1}' 
+}
+auto_lan() {
+    if [ "$TV" = all ]; then
+        dev=$(jq -er '.Interface | strings' "$BASE/lan.json" 2>/dev/null) || dev=
+        if [ -z "$dev" ]; then
+            # Core-only installations: use Keenetic's home bridge, only if present.
+            ip link show dev br0 >/dev/null 2>&1 || return 1
+            dev=br0
+        fi
+        printf '%s\n' "$dev"
+    else
+        # A local device must have a directly connected route, not a gateway.
+        ip route get "$TV" 2>/dev/null | awk '
+          NR==1{
+            if($1=="local"||$1=="unreachable"||$1=="broadcast")exit 1
+            for(i=1;i<=NF;i++){if($i=="via")exit 1;if($i=="dev"&&i<NF)d=$(i+1)}
+            if(d!=""&&d!="lo"){print d;exit 0}exit 1
+          }'
+    fi
+}
 settings() {
     [ "$#" -le 5 ] || die 'Usage: kndctl start [all|IPv4] [0|1] [5|10|15|30] [LAN] [WAN]'
-    TV=${1:-all}; PCAP=${2:-0}; DEPTH=${3:-5}; LAN=${4:-br0}; WAN=${5:-eth3}
+    TV=${1:-all}; PCAP=${2:-0}; DEPTH=${3:-5}; LAN=${4:-auto}; WAN=${5:-auto}
     if [ "$TV" != all ]; then
         case "$TV" in ''|*[!0-9.]*) die 'Invalid IPv4';; esac
         printf '%s\n' "$TV" | awk -F. 'NF==4 {ok=1;for(i=1;i<=4;i++)if($i==""||$i+0>255||length($i)>3||($i>0&&substr($i,1,1)=="0"))ok=0} END{exit !ok}' || die 'Invalid IPv4'
     fi
     case "$PCAP" in 0|1) :;; *) die 'Invalid capture mode';; esac
     case "$DEPTH" in 5|10|15|30) KEEP=$((DEPTH*2+1));; *) die 'Invalid history depth';; esac
-    for intf in "$LAN" "$WAN"; do case "$intf" in ''|*[!a-zA-Z0-9._-]*) die 'Invalid interface';; esac; done
+    if [ "$LAN" = auto ]; then LAN=$(auto_lan) || die 'Cannot detect LAN interface; choose it manually.'; fi
+    if [ "$WAN" = auto ]; then WAN=$(auto_wan) || die 'Cannot detect unambiguous IPv4 WAN; choose it manually.'; fi
+    for intf in "$LAN" "$WAN"; do valid_ifname "$intf" || die 'Invalid or undetected interface'; done
     [ "$LAN" != "$WAN" ] || die 'LAN and WAN must differ'
     if [ "$TV" = all ]; then FILTER='ip or ip6 or arp'; POLL=5; else FILTER="host $TV"; POLL=2; fi
 }
 preflight() {
-    need curl jq ip iptables netstat awk sed grep tar gzip du df nohup nice mktemp
+    need curl jq ip iptables netstat awk sed grep tar gzip du df nohup nice mktemp wc
     [ -r /proc/sys/kernel/random/boot_id ] || die 'Kernel boot ID unavailable'
     [ -r /proc/net/nf_conntrack ] || die 'conntrack unavailable'
     ip link show dev "$LAN" >/dev/null 2>&1 && ip link show dev "$WAN" >/dev/null 2>&1 || die 'Interface missing'
@@ -136,27 +170,61 @@ baseline() {
     done
     iptables -t nat -nvxL xkeen; iptables -t mangle -nvxL xkeen
 }
+# Append only complete snapshots, never cut JSON or conntrack lines at a file limit.
+bounded_append() {
+    src=$1; dst=$2; limit=$3
+    bytes=$(wc -c < "$src") || return 1
+    old=0; [ ! -f "$dst" ] || old=$(wc -c < "$dst") || return 1
+    [ "$((old+bytes))" -le "$limit" ] || return 2
+    cat "$src" >> "$dst"
+}
 sample() (
-    # A per-file kernel limit bounds text logs and temporary API response.
-    ulimit -f 1024 || exit 1
+    # Linux/ash ulimit -f uses 512-byte blocks. A 4 MiB segment cap
+    # covers multiple normal snapshots; explicit limits act before the kernel.
+    ulimit -f 8192 || exit 1
     ts=$(stamp)
-    tmp="$d/api.tmp"
-    if (ulimit -f 2048; exec curl -fsS --noproxy '*' --max-time 2 --max-filesize 2097152 "$API/connections" -o "$tmp") 2>/dev/null; then
-        if ! jq -ce --arg tv "$TV" --arg ts "$ts" '
+    tmp="$d/api.tmp"; js="$d/mihomo.tmp"; ct="$d/conntrack.tmp"
+    trap 'rm -f "$tmp" "$js" "$ct"' EXIT
+    if (ulimit -f 4096; exec curl -fsS --noproxy '*' --max-time 2 --max-filesize 2097152 "$API/connections" -o "$tmp") 2>/dev/null; then
+        if jq -ce --arg tv "$TV" --arg ts "$ts" '
           if has("connections") and (.connections==null or (.connections|type=="array")) then
           {time:$ts,connections:[(.connections // [])[] | select($tv=="all" or .metadata.sourceIP==$tv or .metadata.sourceIP==("::ffff:"+$tv)) |
              {id,start,upload,download,chains,rule,rulePayload,metadata:{network:.metadata.network,type:.metadata.type,sourceIP:.metadata.sourceIP,sourcePort:.metadata.sourcePort,destinationIP:.metadata.destinationIP,destinationPort:.metadata.destinationPort,host:.metadata.host,dnsMode:.metadata.dnsMode,remoteDestination:.metadata.remoteDestination}}]}
-          else error("unexpected schema") end' "$tmp" >> "$d/mihomo.jsonl" 2>/dev/null; then
+          else error("unexpected schema") end' "$tmp" > "$js" 2>/dev/null; then
+            if [ "$(wc -c < "$js")" -gt 786432 ]; then
+                printf '%s MIHOMO_SNAPSHOT_LIMIT (snapshot omitted)\n' "$ts" >> "$d/sample-errors.log"
+            elif ! bounded_append "$js" "$d/mihomo.jsonl" 4194304; then
+                printf '%s MIHOMO_SEGMENT_LIMIT_OR_WRITE_ERROR (snapshot omitted or write failed)\n' "$ts" >> "$d/sample-errors.log"
+            fi
+        else
             printf '%s API_JSON_ERROR\n' "$ts" >> "$d/sample-errors.log"
         fi
     else
         printf '%s API_REQUEST_ERROR\n' "$ts" >> "$d/sample-errors.log"
     fi
-    rm -f "$tmp"
-    { printf '\n=== %s ===\n' "$ts"
-      awk -v ip="$TV" '{if(ip=="all"){print;next} for(i=1;i<=NF;i++) if($i=="src="ip || $i=="dst="ip){print;break}}' /proc/net/nf_conntrack
-    } >> "$d/conntrack.log"
+    if [ "$TV" = all ]; then cap=524288; else cap=196608; fi
+    # Count matches across the entire table. Keep complete lines; record every omission.
+    LC_ALL=C awk -v ip="$TV" -v ts="$ts" -v cap="$cap" '
+        BEGIN{printf "\n=== %s ===\n",ts}
+        {
+          matchrow=(ip=="all")
+          if(!matchrow)for(i=1;i<=NF;i++)if($i=="src="ip||$i=="dst="ip){matchrow=1;break}
+          if(matchrow){matched++;n=length($0)+1;if(bytes+n<=cap){print;bytes+=n;written++}}
+        }
+        END{printf "# CONNTRACK matched=%d written=%d omitted=%d cap_bytes=%d\n",matched,written,matched-written,cap;if(matched>written)exit 3}
+    ' /proc/net/nf_conntrack > "$ct"
+    rc=$?
+    if [ "$rc" -eq 3 ]; then
+        printf '%s CONNTRACK_SNAPSHOT_TRUNCATED (see count in snapshot)\n' "$ts" >> "$d/sample-errors.log"
+    elif [ "$rc" -ne 0 ]; then
+        printf '%s CONNTRACK_READ_ERROR\n' "$ts" >> "$d/sample-errors.log"
+        exit 1
+    fi
+    if ! bounded_append "$ct" "$d/conntrack.log" 4194304; then
+        printf '%s CONNTRACK_SEGMENT_LIMIT_OR_WRITE_ERROR (snapshot omitted or write failed)\n' "$ts" >> "$d/sample-errors.log"
+    fi
 )
+
 resources() (
     ulimit -f 1024 || exit 1
     {
@@ -216,7 +284,7 @@ finish_caps() {
 }
 archive() {
     # Never package temporary unfiltered API payloads (including reboot recovery).
-    for f in "$RING"/seg-*/api.tmp; do
+    for f in "$RING"/seg-*/api.tmp "$RING"/seg-*/mihomo.tmp "$RING"/seg-*/conntrack.tmp; do
         [ ! -f "$f" ] || rm -f "$f" || return 1
     done
     # Raw <= ~115 MiB in ordinary bounded operation; check before duplicating.
@@ -246,9 +314,6 @@ run_worker() {
     n=0; reason=STOP_REQUEST; cpu_high=0; prev_total=0; prev_idle=0
     while [ ! -f "$WORK/stop.request" ]; do
         if [ -f "$WORK/mark.first" ]; then
-            m=$(cat "$WORK/mark.first")
-            case "$m" in ''|*[!0-9]*) m=$(mono);; esac
-            [ "$(( $(mono)-m ))" -lt "$POST" ] || { reason=POST_WINDOW_COMPLETE; break; }
             [ "$(sizek "$WORK")" -lt "$BUDGET" ] || { reason=MARKED_STORAGE_LIMIT; break; }
         else
             prune || { reason=PRUNE_FAILED; break; }
@@ -263,11 +328,6 @@ run_worker() {
         next=0; lanwarn=0; wanwarn=0
         while [ "$(( $(mono)-begin ))" -lt "$SEG" ]; do
             [ ! -f "$WORK/stop.request" ] || break
-            if [ -f "$WORK/mark.first" ]; then
-                m=$(cat "$WORK/mark.first")
-                case "$m" in ''|*[!0-9]*) m=$(mono);; esac
-                if [ "$(( $(mono)-m ))" -ge "$POST" ]; then reason=POST_WINDOW_COMPLETE; touch "$WORK/stop.request"; break; fi
-            fi
             sample || event "SAMPLE_FAILED segment=$n"
             t=$(mono)
             if [ "$t" -ge "$next" ]; then
@@ -337,7 +397,7 @@ status_cmd() {
     if [ -d "$WORK" ]; then
         printf 'Raw KiB: '; sizek "$WORK"
         s=$(oldest); if [ -n "$s" ]; then printf 'Oldest retained: '; cat "$s/start.txt"; fi
-        [ ! -f "$WORK/mark.first" ] || echo 'Incident marked; history frozen.'
+        [ ! -f "$WORK/mark.first" ] || echo 'Incident marked; history frozen. Stop manually when ready.'
         tail -n 8 "$WORK/events.log" 2>/dev/null || :
         [ ! -f "$WORK/result.txt" ] || cat "$WORK/result.txt"
     fi
@@ -349,16 +409,11 @@ status_cmd() {
 mark_cmd() {
     [ ! -f "$UNINSTALL" ] || die 'Uninstall in progress.'
     running && [ ! -f "$BASE/finalizing" ] || die 'Not recording.'
-    [ "$#" -le 1 ] || die 'Usage: mark [restart|recovered]'
-    label=${1:-incident}
-    case "$label" in incident|restart|recovered) :;; *) die 'Use mark, mark restart, or mark recovered';; esac
-    if [ "$label" = incident ]; then
-        (set -C; mono > "$WORK/mark.first") 2>/dev/null || { echo 'Incident already marked'; return; }
-    else
-        [ -f "$WORK/mark.first" ] || die 'Mark incident first.'
-    fi
-    event "MARK $label" || die 'Cannot write event'
-    echo "Marked: $label at $(stamp)"
+    [ "$#" -eq 0 ] || die 'Usage: mark'
+    (set -C; mono > "$WORK/mark.first") 2>/dev/null || { echo 'Incident already marked'; return; }
+    event "MARK incident" || die 'Cannot write event'
+    echo "Marked: incident at $(stamp)"
+
 }
 stop_cmd() {
     [ ! -f "$UNINSTALL" ] || die 'Uninstall in progress.'
@@ -431,12 +486,13 @@ case "${1:-install}" in
         case "$1" in
             start) shift; start_cmd "$@" ;;
             status) status_cmd ;;
+            interfaces) shift; [ "$#" -le 1 ] || die 'Usage: kndctl interfaces [all|IPv4]'; settings "${1:-all}" 0 5 auto auto; printf 'LAN=%s\nWAN=%s\n' "$LAN" "$WAN" ;;
             mark) shift; mark_cmd "$@" ;;
             stop) stop_cmd ;;
             uninstall) shift; uninstall_cmd "$@" ;;
             password) operation_lock; [ ! -f "$UNINSTALL" ] || die 'Uninstall in progress'; password_input set-password && sh /opt/etc/init.d/S99knd restart ;;
             _setup-lan) shift; password_input setup-lan "$@" ;;
             _run) shift; settings "$@"; [ -f "$BASE/active" ] && [ -d "$RING" ] && ! running || die "Worker already running or not initialized"; run_worker; ret=$?; rm -f "$BASE/active" "$BASE/finalizing" "$BASE/worker.pid"; exit "$ret" ;;
-            *) die 'Usage: kndctl start|status|mark [restart|recovered]|stop|password|uninstall --yes' ;;
+            *) die 'Usage: kndctl start|status|mark|stop|password|uninstall --yes' ;;
         esac ;;
 esac

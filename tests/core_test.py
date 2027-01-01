@@ -25,7 +25,7 @@ else: print(out)
     for c in ('ip','iptables','netstat'):
         mock(c,'#!/bin/sh\necho mock '+c+'\n')
     # Only the test copy uses fake interfaces, proc file, root bypass and accelerated timings.
-    s=src.replace('PATH=/opt/bin:/opt/sbin:',f'PATH={b}:').replace('BASE=/opt/knd',f'BASE={r}/data').replace('BIN=/opt/bin/kndctl',f'BIN={b}/kndctl').replace('/opt/bin/.kndctl.',str(b/'temp.')).replace('[ -d /opt/bin ]','[ -d "'+str(b)+'" ]').replace('/proc/net/nf_conntrack',str(fake)).replace('[ -d "/sys/class/net/$LAN" ] && [ -d "/sys/class/net/$WAN" ]','[ 1 = 1 ]').replace('LAN=br0','LAN=lo').replace('[ "$(id -u)" = 0 ]','[ 1 = 1 ]').replace('SEG=30','SEG=1').replace('POST=180','POST=4').replace('sleep "$POLL"','sleep 0.15').replace('if [ "$busy" -ge 95 ]','if [ "$busy" -ge 101 ]')
+    s=src.replace('PATH=/opt/bin:/opt/sbin:',f'PATH={b}:').replace('BASE=/opt/knd',f'BASE={r}/data').replace('BIN=/opt/bin/kndctl',f'BIN={b}/kndctl').replace('/opt/bin/.kndctl.',str(b/'temp.')).replace('[ -d /opt/bin ]','[ -d "'+str(b)+'" ]').replace('/proc/net/nf_conntrack',str(fake)).replace('[ -d "/sys/class/net/$LAN" ] && [ -d "/sys/class/net/$WAN" ]','[ 1 = 1 ]').replace('LAN=br0','LAN=lo').replace('[ "$(id -u)" = 0 ]','[ 1 = 1 ]').replace('SEG=30','SEG=1').replace('sleep "$POLL"','sleep 0.15').replace('if [ "$busy" -ge 95 ]','if [ "$busy" -ge 101 ]')
     install=r/'installer.sh';install.write_text(s);install.chmod(0o755)
     def run(*a, checked=True):
         p=subprocess.run(list(map(str,a)), text=True, capture_output=True, timeout=100)
@@ -42,9 +42,10 @@ else: print(out)
     assert 6<=len(segs)<=12, len(segs)
     assert min(int(p.name[4:]) for p in segs)>1
     run(cli,'mark')
-    run(cli,'mark','restart')
-    run(cli,'mark','recovered')
+    assert run(cli,'mark','restart',checked=False).returncode
     time.sleep(6)
+    assert (data/'active').exists(), 'marked capture unexpectedly stopped'
+    assert not (data/'knd-incident.tar.gz').exists()
     run(cli,'stop')
     a=data/'knd-incident.tar.gz'
     assert a.exists()
@@ -52,7 +53,7 @@ else: print(out)
         names=t.getnames()
         events=t.extractfile('session/events.log').read().decode()
         print(events)
-        assert 'MARK incident' in events and 'MARK restart' in events and 'MARK recovered' in events and 'POST_WINDOW_COMPLETE' in events
+        assert 'MARK incident' in events and 'END reason=STOP_REQUEST' in events and 'POST_WINDOW_COMPLETE' not in events
         assert any(n.endswith('lan.pcap') for n in names)
         assert any(n.endswith('wan.pcap') for n in names)
         js=[n for n in names if n.endswith('mihomo.jsonl')]
@@ -90,4 +91,4 @@ else: print(out)
         except FileNotFoundError: continue
         assert state=='Z', (pid,state)
 
-    print('PASS: install/start/rotation/mark/auto-stop/archive/filter/active-uninstall')
+    print('PASS: install/start/rotation/mark/manual-stop/archive/filter/active-uninstall')

@@ -51,12 +51,11 @@ func arguments(a action) ([]string,error) {
  case "start":
   if a.Scope!="all" {ip:=net.ParseIP(a.Scope); if ip==nil || ip.To4()==nil || strings.Contains(a.Scope,":") {return nil,errors.New("Укажи all или IPv4")}}
   switch a.Depth {case 5,10,15,30: default:return nil,errors.New("Недопустимая глубина")}
-  if !validInterface(a.LAN)||!validInterface(a.WAN)||a.LAN==a.WAN {return nil,errors.New("Проверь интерфейсы")}
+  if a.LAN==""{a.LAN="auto"};if a.WAN==""{a.WAN="auto"}
+  if !validInterface(a.LAN)||!validInterface(a.WAN)||(a.LAN==a.WAN&&a.LAN!="auto") {return nil,errors.New("Проверь интерфейсы")}
   capMode:="0";if a.PCAP {capMode="1"}
   return []string{"start",a.Scope,capMode,fmt.Sprint(a.Depth),a.LAN,a.WAN},nil
  case "mark":return []string{"mark"},nil
- case "restart":return []string{"mark","restart"},nil
- case "recovered":return []string{"mark","recovered"},nil
  case "stop":return []string{"stop"},nil
  default:return nil,errors.New("Неизвестная команда")
  }
@@ -137,7 +136,7 @@ func latestJSON(base string) json.RawMessage {
  sort.Sort(sort.Reverse(sort.StringSlice(files)))
  for _,p:=range files {
   f,err:=os.Open(p);if err!=nil{continue}
-  sc:=bufio.NewScanner(io.LimitReader(f,2<<20));sc.Buffer(make([]byte,4096),1<<20)
+  sc:=bufio.NewScanner(io.LimitReader(f,4<<20));sc.Buffer(make([]byte,4096),1<<20)
   var last json.RawMessage
   for sc.Scan(){b:=sc.Bytes();if json.Valid(b){last=append(last[:0],b...)}}
   f.Close()
@@ -162,7 +161,7 @@ func (d *dashboard) archive(w http.ResponseWriter,r *http.Request){
 func (d *dashboard) handler() http.Handler{
  mux:=http.NewServeMux()
  mux.HandleFunc("/api/status",d.status);mux.HandleFunc("/api/action",d.act)
- mux.HandleFunc("/api/connections",d.connections);mux.HandleFunc("/archive",d.archive)
+ mux.HandleFunc("/api/connections",d.connections);mux.HandleFunc("/api/devices",d.devices);mux.HandleFunc("/api/interfaces",d.interfaces);mux.HandleFunc("/archive",d.archive)
  sub,_:=fs.Sub(content,"static")
  mux.Handle("/",http.FileServer(http.FS(sub)))
  return d.secure(mux)
