@@ -1,6 +1,6 @@
 # Test status — 1.1.0-dev.6
 
-Selectable raw storage limit (256/512/1024 MiB), live usage and stop reason, dynamic archive/disk reserve, nonblocking web stop and longer archive download deadline. Local and CI results recorded after verification; real Keenetic verification pending. No official release.
+Selectable raw storage limit (256/512/1024 MiB), live usage and stop reason, dynamic archive/disk reserve, nonblocking web stop and longer archive download deadline. PASS: local shell/JS syntax, network/UI/storage regressions and simulated core lifecycle. The initial CI exposed duplicate numbering under concurrent marks; the fix uses atomic boot-scoped locks without stealing active locks. [Development CI](https://github.com/BrainFix/Keenetic-Network-Diagnostic/actions/runs/53214497555) passed Go tests/vet, core tests (continued recording above old threshold, 256 MiB automatic stop, recovery, concurrent marks), network and storage tests (132 MiB incompressible archive, low-space raw preservation), UI tests, ARM64 cross-build and installer validation. [Publication](https://github.com/BrainFix/Keenetic-Network-Diagnostic/actions/runs/53214678806) verified the public installer download; [test distribution](https://github.com/BrainFix/Keenetic-Network-Diagnostic/tree/f4405dd0c7019e858acf3e4422c48a81e8bece65/1.1.0-dev.6). Real Keenetic verification pending. No official release.
 
 ## Previous versions
 

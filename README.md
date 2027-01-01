@@ -19,7 +19,17 @@ Keenetic Peak KN-2710, Linux ARM64 (aarch64), Entware, BusyBox ash, root. Для
 
 ## Установка
 
-Тестовый установщик ARM64 публикуется после успешных проверок в [test-dist](https://github.com/BrainFix/Keenetic-Network-Diagnostic/tree/test-dist).
+Проверенная тестовая сборка ARM64. На маршрутизаторе по SSH:
+
+```sh
+( set -e
+f=$(mktemp /tmp/knd-install.XXXXXX)
+trap 'rm -f "$f"' EXIT
+curl -fsSL 'https://raw.githubusercontent.com/BrainFix/Keenetic-Network-Diagnostic/f4405dd0c7019e858acf3e4422c48a81e8bece65/1.1.0-dev.6/knd-install-1.1.0-dev.6.sh' -o "$f"
+printf '%s  %s\n' '76648e0027be47d98949dd9d397219a6ee4fadbb64fb1e6ac2725724eebe7a0f' "$f" | sha256sum -c -
+sh "$f"
+)
+```
 
 При обновлении сначала остановите запись, сохраните архив и удалите предыдущую версию командой `kndctl uninstall --yes`. Установщик не перезаписывает существующую установку.
 
