@@ -1,5 +1,5 @@
 #!/bin/sh
-# Keenetic Network Diagnostic 1.1.0-dev.4 - Entware / BusyBox ash
+# Keenetic Network Diagnostic 1.1.0-dev.5 - Entware / BusyBox ash
 # No network configuration changes. All API requests are read-only.
 set -u
 umask 077
@@ -14,7 +14,7 @@ POLL=5
 LAN=br0
 WAN=eth3
 API=http://127.0.0.1:9090
-VERSION=1.1.0-dev.4
+VERSION=1.1.0-dev.5
 SEG=30
 # du -k is allocated KiB. Reserve space for active segment + archive.
 BUDGET=92160
@@ -24,6 +24,7 @@ ARCH="$BASE/knd-incident.tar.gz"
 TAG="$BASE/.knd-diagnostic"
 UNINSTALL="$BASE/uninstall.request"
 OPLOCK="$BASE/operation.lock"
+INCIDENTS="$WORK/incidents.log"
 err() { printf '%s\n' "$*" >&2; }
 die() { err "$*"; exit 1; }
 stamp() { date '+%Y-%m-%dT%H:%M:%S%z'; }
@@ -57,6 +58,11 @@ operation_lock() {
     printf '%s %s %s\n' "$$" "$(starttime "$$")" "$(cat /proc/sys/kernel/random/boot_id)" > "$OPLOCK/owner" || die 'Cannot acquire operation lock'
     trap 'rm -f "$OPLOCK/owner"; rmdir "$OPLOCK" 2>/dev/null || :' EXIT
 }
+with_incident_lock() (
+    OPLOCK="$BASE/incident.lock"
+    operation_lock
+    "$@"
+)
 password_input() (
     need stty
     state=$(stty -g < /dev/tty) || die 'A terminal is required to set the password.'
@@ -248,14 +254,14 @@ oldest() {
 }
 prune() {
     # Retain up to 11 completed 30s segments plus the active segment.
-    while [ ! -f "$WORK/mark.first" ]; do
+    while [ ! -s "$INCIDENTS" ]; do
         count=0
         for s in "$RING"/seg-*; do [ -d "$s" ] && count=$((count+1)); done
         k=$(sizek "$WORK")
         [ -n "$k" ] || return 1
         [ "$count" -le "$KEEP" ] && [ "$k" -lt "$BUDGET" ] && return 0
         s=$(oldest); [ -n "$s" ] || return 1
-        [ ! -f "$WORK/mark.first" ] || return 0
+        [ ! -s "$INCIDENTS" ] || return 0
         if [ "$count" -gt "$KEEP" ]; then
             rm -rf "$s" || return 1
         else
@@ -265,7 +271,7 @@ prune() {
             for f in "$RING"/seg-*/wan.pcap "$RING"/seg-*/lan.pcap; do
                 if [ -f "$f" ]; then victim=$f; break; fi
             done
-            [ ! -f "$WORK/mark.first" ] || return 0
+            [ ! -s "$INCIDENTS" ] || return 0
             if [ -n "$victim" ]; then
                 event "PCAP_HISTORY_SHORTENED_DISK file=${victim#"$RING"/}"
                 rm -f "$victim" || return 1
@@ -297,6 +303,7 @@ archive() {
         gzip -t "$BASE/.archive.partial" &&
         mv "$BASE/.archive.partial" "$ARCH"; then
         [ ! -f "$WORK/result.txt" ] || cp "$WORK/result.txt" "$BASE/last-result.txt"
+        [ ! -s "$INCIDENTS" ] || incident_summary "$INCIDENTS" > "$BASE/last-incidents.txt"
         rm -rf "$WORK"
         return 0
     fi
@@ -313,10 +320,10 @@ run_worker() {
     event "START version=$VERSION scope=$TV pcap=$PCAP depth=$DEPTH lan=$LAN wan=$WAN"
     n=0; reason=STOP_REQUEST; cpu_high=0; prev_total=0; prev_idle=0
     while [ ! -f "$WORK/stop.request" ]; do
-        if [ -f "$WORK/mark.first" ]; then
+        if [ -s "$INCIDENTS" ]; then
             [ "$(sizek "$WORK")" -lt "$BUDGET" ] || { reason=MARKED_STORAGE_LIMIT; break; }
         else
-            prune || { reason=PRUNE_FAILED; break; }
+            with_incident_lock prune || { reason=PRUNE_FAILED; break; }
         fi
         n=$((n+1)); d="$RING/seg-$(printf '%08d' "$n")"
         mkdir "$d" || { reason=MKDIR_FAILED; break; }
@@ -361,12 +368,13 @@ run_worker() {
         finish_caps
         printf '%s uptime=%s\n' "$(stamp)" "$(mono)" > "$d/end.txt"
         # Failure at the size cap is a recorded gap, not evidence of packet loss.
-        if [ -f "$WORK/mark.first" ] && [ "$(sizek "$WORK")" -ge "$BUDGET" ]; then reason=MARKED_STORAGE_LIMIT; break; fi
+        if [ -s "$INCIDENTS" ] && [ "$(sizek "$WORK")" -ge "$BUDGET" ]; then reason=MARKED_STORAGE_LIMIT; break; fi
     done
+    [ ! -f "$UNINSTALL" ] || return 0
+    with_incident_lock touch "$BASE/finalizing" || return 1
     [ ! -f "$UNINSTALL" ] || return 0
     event "END reason=$reason"
     printf '%s\n' "$reason" > "$WORK/result.txt"
-    touch "$BASE/finalizing"
     # Keep a separate lock flag during finalization, including archive creation.
     archive
 }
@@ -380,7 +388,7 @@ start_cmd() {
     [ ! -f "$BASE/active" ] || die 'Active or interrupted session; use status.'
     mkdir -m 700 "$WORK" 2>/dev/null || die 'Session exists: use status; preserve raw data before retrying.'
     mkdir "$RING" || die 'Cannot create segments'
-    rm -f "$BASE/last-result.txt"
+    rm -f "$BASE/last-result.txt" "$BASE/last-incidents.txt"
     # Archive finalization lock lives outside session.
     cat /proc/sys/kernel/random/boot_id > "$BASE/active" || die 'Cannot create active flag'
     nohup nice -n 10 "$BIN" _run "$TV" "$PCAP" "$DEPTH" "$LAN" "$WAN" </dev/null >/dev/null 2>&1 &
@@ -391,29 +399,54 @@ start_cmd() {
     done
     die 'Worker did not confirm startup; inspect status.'
 }
+incident_summary() {
+    if [ -s "$1" ]; then
+        awk 'END {printf "Incidents: %d\nLast incident: %s\n", NR, $1}' "$1"
+    else
+        echo "Incidents: 0"
+    fi
+}
 status_cmd() {
     printf 'Keenetic Network Diagnostic %s\n' "$VERSION"
-    if running; then if [ -f "$BASE/finalizing" ]; then echo "Finalizing: PID $p"; else echo "Recording: PID $p"; fi; elif [ -f "$BASE/active" ]; then echo 'Finalizing or stale active flag (see README)'; else echo 'Not recording'; fi
+    if running; then if [ -f "$BASE/finalizing" ]; then echo "Finalizing: PID $p"; elif [ -f "$WORK/stop.request" ]; then echo "Stopping: PID $p"; else echo "Recording: PID $p"; fi; elif [ -f "$BASE/active" ]; then echo 'Finalizing or stale active flag (see README)'; else echo 'Not recording'; fi
     if [ -d "$WORK" ]; then
         printf 'Raw KiB: '; sizek "$WORK"
         s=$(oldest); if [ -n "$s" ]; then printf 'Oldest retained: '; cat "$s/start.txt"; fi
-        [ ! -f "$WORK/mark.first" ] || echo 'Incident marked; history frozen. Stop manually when ready.'
+        [ ! -s "$INCIDENTS" ] || echo 'Incident marked; history frozen. Stop manually when ready.'
+        incident_summary "$INCIDENTS"
         tail -n 8 "$WORK/events.log" 2>/dev/null || :
         [ ! -f "$WORK/result.txt" ] || cat "$WORK/result.txt"
     fi
-    [ ! -f "$ARCH" ] || ls -lh "$ARCH"
+    if [ -f "$ARCH" ]; then ls -lh "$ARCH"; if [ ! -d "$WORK" ]; then if [ -f "$BASE/last-incidents.txt" ]; then cat "$BASE/last-incidents.txt"; else echo "Incidents: 0"; fi; fi; fi
     [ ! -f "$BASE/last-result.txt" ] || { printf 'Last stop reason: '; cat "$BASE/last-result.txt"; }
     printf 'Available RAM KiB: '; health
     df -h "$BASE"
 }
-mark_cmd() {
+mark_locked() {
     [ ! -f "$UNINSTALL" ] || die 'Uninstall in progress.'
-    running && [ ! -f "$BASE/finalizing" ] || die 'Not recording.'
+    running && [ ! -f "$BASE/finalizing" ] && [ ! -f "$WORK/stop.request" ] || die 'Not recording.'
+    # Dedicated bounded log is authoritative, even if the general events log fills.
+    n=0
+    if [ -s "$INCIDENTS" ]; then
+        [ "$(wc -c < "$INCIDENTS")" -lt 60000 ] || die 'Incident log limit reached; stop and save the archive.'
+        n=$(awk 'END {print NR+0}' "$INCIDENTS") || die 'Cannot count incidents'
+    fi
+    n=$((n+1))
+    ts=$1; up=$2
+    line="$ts uptime=$up MARK incident=$n"
+    (ulimit -f 128; printf '%s\n' "$line" >> "$INCIDENTS") || die 'Cannot write incident'
+    # Keep the original marker for archive compatibility; never overwrite it.
+    if [ "$n" -eq 1 ]; then
+        printf '%s\n' "$up" > "$WORK/mark.first" || err 'Cannot write compatibility marker; incident log retained.'
+    fi
+    (ulimit -f 128; printf '%s\n' "$line" >> "$WORK/events.log") 2>/dev/null || err 'General event log full; incident log retained.'
+    echo "Marked: incident #$n at $ts"
+}
+mark_cmd() {
     [ "$#" -eq 0 ] || die 'Usage: mark'
-    (set -C; mono > "$WORK/mark.first") 2>/dev/null || { echo 'Incident already marked'; return; }
-    event "MARK incident" || die 'Cannot write event'
-    echo "Marked: incident at $(stamp)"
-
+    ts=$(stamp); up=$(mono)
+    operation_lock
+    with_incident_lock mark_locked "$ts" "$up"
 }
 stop_cmd() {
     [ ! -f "$UNINSTALL" ] || die 'Uninstall in progress.'

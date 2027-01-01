@@ -122,6 +122,7 @@ func (d *dashboard) act(w http.ResponseWriter,r *http.Request){
  if a.Action=="delete-archive" {
   if _,err:=os.Stat(filepath.Join(d.base,"active"));!os.IsNotExist(err){writeJSON(w,409,map[string]any{"error":"Сначала останови наблюдение"});return}
   if err:=os.Remove(filepath.Join(d.base,"knd-incident.tar.gz"));err!=nil{writeJSON(w,409,map[string]any{"error":"Не удалось удалить архив"});return}
+  if err:=os.Remove(filepath.Join(d.base,"last-incidents.txt"));err!=nil&&!os.IsNotExist(err){writeJSON(w,200,map[string]any{"output":"Архив удалён. Сводка отметок будет очищена при следующем запуске."});return}
   writeJSON(w,200,map[string]any{"output":"Архив удалён. Можно начать новую запись."});return
  }
  args,_:=arguments(a)

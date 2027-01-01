@@ -4,9 +4,9 @@ let busy=false, latest=null;
 let netRequest=0;
 function scopeValue(){return $('scope').value==='manual'?$('manualIP').value.trim():$('scope').value}
 function renderAccess(){
- const active=latest?.active===true, marked=latest?.output?.includes('Incident marked')===true;
+ const active=latest?.active===true, recording=active&&/^Recording: /m.test(latest?.output||'');
  $('startButton').disabled=busy||!latest||active||latest.raw||latest.archive;
- $('mark').disabled=busy||!active||marked;
+ $('mark').disabled=busy||!recording;
  $('stop').disabled=busy||!(active||latest?.raw);
  const downloadable=latest?.archive===true&&!busy;
  $('deleteArchive').disabled=!downloadable;
@@ -14,12 +14,15 @@ function renderAccess(){
 }
 async function status(){
  try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);latest=await r.json();const s=latest.output||'';$('log').textContent=s;
- $('state').textContent=s.includes('Finalizing:')?'Упаковка':s.includes('Recording:')?'Запись активна':latest.archive?'Архив готов':latest.active?'Состояние требует проверки':'Остановлено';
+ $('state').textContent=s.includes('Finalizing:')?'Упаковка':s.includes('Stopping:')?'Остановка':s.includes('Recording:')?'Запись активна':latest.archive?'Архив готов':latest.active?'Состояние требует проверки':'Остановлено';
  const raw=s.match(/Raw KiB: (\d+)/),ram=s.match(/Available RAM KiB: (\d+)/),old=s.match(/Oldest retained: (\S+)/);
  $('raw').textContent=raw?(Number(raw[1])/1024).toFixed(1)+' МиБ':'—';
  $('ram').textContent=ram?Math.round(Number(ram[1])/1024)+' МиБ':'—';
  $('oldest').textContent=old?old[1].slice(11,19):'—';
- }catch(e){latest=null;$('state').textContent='Нет связи';$('log').textContent=String(e)}finally{renderAccess()}
+ const count=s.match(/^Incidents: (\d+)$/m),last=s.match(/^Last incident: (\S+)$/m);
+ $('incidentCount').textContent=count?count[1]:'0';
+ $('lastIncident').textContent=last?last[1].slice(11,19):'—';
+ }catch(e){latest=null;$('incidentCount').textContent='—';$('lastIncident').textContent='—';$('state').textContent='Нет связи';$('log').textContent=String(e)}finally{renderAccess()}
 }
 async function connections(){
  try{const r=await fetch('/api/connections',{cache:'no-store'});if(!r.ok)return;const j=await r.json();$('connections').replaceChildren();$('connectionTime').textContent=j?.time||'—';

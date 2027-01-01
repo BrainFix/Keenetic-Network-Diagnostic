@@ -41,9 +41,21 @@ else: print(out)
     segs=list((data/'session/segments').glob('seg-*'))
     assert 6<=len(segs)<=12, len(segs)
     assert min(int(p.name[4:]) for p in segs)>1
-    run(cli,'mark')
+    assert 'incident #1' in run(cli,'mark').stdout
+    first=(data/'session/mark.first').read_text()
+    kept={p.name for p in (data/'session/segments').glob('seg-*')}
     assert run(cli,'mark','restart',checked=False).returncode
+    time.sleep(3)
+    # Concurrent requests (e.g. SSH and UI) must both be numbered once.
+    ps=[subprocess.Popen([str(cli),'mark'],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) for _ in range(2)]
+    results=[p.communicate(timeout=30) for p in ps]
+    assert all(p.returncode==0 for p in ps), results
+    assert {out.split('incident #')[1].split()[0] for out,err in results}=={'2','3'}, results
+    assert (data/'session/mark.first').read_text()==first
     time.sleep(6)
+    assert kept <= {p.name for p in (data/'session/segments').glob('seg-*')}
+    live=run(cli,'status').stdout
+    assert 'Incidents: 3' in live and 'Last incident:' in live
     assert (data/'active').exists(), 'marked capture unexpectedly stopped'
     assert not (data/'knd-incident.tar.gz').exists()
     run(cli,'stop')
@@ -53,6 +65,10 @@ else: print(out)
         names=t.getnames()
         events=t.extractfile('session/events.log').read().decode()
         print(events)
+        marks=t.extractfile('session/incidents.log').read().decode().splitlines()
+        assert len(marks)==3 and [m.split('incident=')[1] for m in marks]==['1','2','3'], marks
+        assert all(m in events for m in marks), events
+        assert t.extractfile('session/mark.first').read().decode()==first
         assert 'MARK incident' in events and 'END reason=STOP_REQUEST' in events and 'POST_WINDOW_COMPLETE' not in events
         assert any(n.endswith('lan.pcap') for n in names)
         assert any(n.endswith('wan.pcap') for n in names)
@@ -65,11 +81,14 @@ else: print(out)
             if n.endswith('conntrack.log'):
                 assert b'192.0.2.100' not in t.extractfile(n).read()
     assert not (data/'session').exists()
+    assert 'Incidents: 3' in run(cli,'status').stdout
+    assert run(cli,'mark',checked=False).returncode
     assert run(cli,'start',checked=False).returncode
     assert run(cli,'uninstall',checked=False).returncode
     a.unlink()
     run(cli,'start','all','0','5','lo','eth3')
     time.sleep(2)
+    assert 'Incidents: 0' in run(cli,'status').stdout
     run(cli,'stop')
     with tarfile.open(a) as t:
         assert b'STOP_REQUEST' in t.extractfile('session/events.log').read()
@@ -91,4 +110,4 @@ else: print(out)
         except FileNotFoundError: continue
         assert state=='Z', (pid,state)
 
-    print('PASS: install/start/rotation/mark/manual-stop/archive/filter/active-uninstall')
+    print('PASS: install/start/rotation/multiple-concurrent-marks/manual-stop/archive/filter/active-uninstall')

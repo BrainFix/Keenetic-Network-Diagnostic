@@ -1,3 +1,10 @@
-# Test status — 1.1.0-dev.4
+# Test status — 1.1.0-dev.5
+
+Repeated incident marks: one preserved pre-incident window, numbered timestamps, no automatic post-mark timer; web status shows count and most recent mark. Local shell/JavaScript syntax and simulated core/network/UI regressions; ARM64 build and Go tests are verified by development CI. Real Keenetic verification pending. No official release.
+
+## Previous version
+
+### Test status — 1.1.0-dev.4
 
 PASS: [development CI](https://github.com/BrainFix/Keenetic-Network-Diagnostic/actions/runs/53192299398), tested commit `7fbb48b62eb8e3bd3117d468412a85c6f355f051`. Go tests/vet (device names, ARP, auto interface arguments, password, TLS, archive controls), shell/JS syntax, simulated diagnostic core (manual stop after marking, rotation, active uninstall), auto LAN/WAN route tests, 512 KiB regression (complete snapshots and explicit truncation), ARM64 cross-build and self-extracting installer checks passed. [Public test distribution](https://github.com/BrainFix/Keenetic-Network-Diagnostic/tree/3782fcdc78d261c093af7aa6260739295daf2fe6/1.1.0-dev.4) verified via unauthenticated download and matching checksum. Real Keenetic device list, route auto-detection, manual post-incident observation and heavy conntrack collection remain to be tested. No official release.
+
