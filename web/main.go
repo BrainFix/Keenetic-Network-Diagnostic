@@ -1,4 +1,4 @@
-// KND development dashboard. No third-party deps. Only loopback HTTP; use SSH forwarding.
+// KND development dashboard. LAN HTTPS or loopback HTTP via SSH forwarding.
 package main
 
 import (
@@ -32,6 +32,7 @@ var content embed.FS
 type dashboard struct {
  base, cli, secret, host string
  commands sync.Mutex
+ lan *net.IPNet
 }
 type action struct {
  Action string `json:"action"`
@@ -79,14 +80,20 @@ func (d *dashboard) secure(next http.Handler) http.Handler {
   w.Header().Set("Referrer-Policy","no-referrer")
   w.Header().Set("Content-Security-Policy","default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
   ip,_,err:=net.SplitHostPort(r.RemoteAddr)
-  if err!=nil || net.ParseIP(ip)==nil || !net.ParseIP(ip).IsLoopback() || r.Host!=d.host {http.Error(w,"Forbidden",http.StatusForbidden);return}
+  peer:=net.ParseIP(ip)
+  if err!=nil || peer==nil || r.Host!=d.host {http.Error(w,"Forbidden",http.StatusForbidden);return}
+  scheme:="http"
+  if d.lan!=nil {
+   if r.TLS==nil || peer.To4()==nil || !d.lan.Contains(peer) {http.Error(w,"Forbidden",http.StatusForbidden);return}
+   scheme="https"
+  } else if !peer.IsLoopback() {http.Error(w,"Forbidden",http.StatusForbidden);return}
   u,p,ok:=r.BasicAuth()
   if !ok || u!="knd" || subtle.ConstantTimeCompare([]byte(p),[]byte(d.secret))!=1 {
    w.Header().Set("WWW-Authenticate",`Basic realm="KND", charset="UTF-8"`);http.Error(w,"Unauthorized",http.StatusUnauthorized);return
   }
   if r.Method!="GET" && r.Method!="HEAD" {
    // Cross-origin browsers cannot send this custom header absent CORS approval.
-   if r.Method!="POST" || r.Header.Get("X-KND-Action")!="1" || r.Header.Get("Origin")!="http://"+d.host {http.Error(w,"Forbidden",http.StatusForbidden);return}
+   if r.Method!="POST" || r.Header.Get("X-KND-Action")!="1" || r.Header.Get("Origin")!=scheme+"://"+d.host {http.Error(w,"Forbidden",http.StatusForbidden);return}
   }
   next.ServeHTTP(w,r)
  })
@@ -97,7 +104,8 @@ func (d *dashboard) status(w http.ResponseWriter,r *http.Request){
  out,err:=d.command(ctx,"status")
  _,archErr:=os.Stat(filepath.Join(d.base,"knd-incident.tar.gz"))
  _,activeErr:=os.Stat(filepath.Join(d.base,"active"))
- writeJSON(w,200,map[string]any{"output":out,"ok":err==nil,"archive":archErr==nil&&os.IsNotExist(activeErr),"active":activeErr==nil})
+ _,rawErr:=os.Stat(filepath.Join(d.base,"session"))
+ writeJSON(w,200,map[string]any{"output":out,"ok":err==nil,"archive":archErr==nil&&os.IsNotExist(activeErr),"active":activeErr==nil,"raw":rawErr==nil})
 }
 func (d *dashboard) act(w http.ResponseWriter,r *http.Request){
  if r.Method!="POST" {http.Error(w,"Method",405);return}
@@ -107,8 +115,14 @@ func (d *dashboard) act(w http.ResponseWriter,r *http.Request){
  var a action
  if dec.Decode(&a)!=nil {writeJSON(w,400,map[string]any{"error":"Неверный запрос"});return}
  var extra any;if dec.Decode(&extra)!=io.EOF {writeJSON(w,400,map[string]any{"error":"Неверный формат"});return}
- args,err:=arguments(a);if err!=nil{writeJSON(w,400,map[string]any{"error":err.Error()});return}
+ if a.Action!="delete-archive" {if _,err:=arguments(a);err!=nil{writeJSON(w,400,map[string]any{"error":err.Error()});return}}
  if !d.commands.TryLock(){writeJSON(w,409,map[string]any{"error":"Другая команда выполняется"});return};defer d.commands.Unlock()
+ if a.Action=="delete-archive" {
+  if _,err:=os.Stat(filepath.Join(d.base,"active"));!os.IsNotExist(err){writeJSON(w,409,map[string]any{"error":"Сначала останови наблюдение"});return}
+  if err:=os.Remove(filepath.Join(d.base,"knd-incident.tar.gz"));err!=nil{writeJSON(w,409,map[string]any{"error":"Не удалось удалить архив"});return}
+  writeJSON(w,200,map[string]any{"output":"Архив удалён. Можно начать новую запись."});return
+ }
+ args,_:=arguments(a)
  // Stop can wait for packaging; keep it independent of browser cancellation.
  ctx,cancel:=context.WithTimeout(context.Background(),110*time.Second);defer cancel()
  out,err:=d.command(ctx,args...)
@@ -159,6 +173,12 @@ func createToken(path string) error{
 func main(){
  const base="/opt/knd"
  tokenPath:=filepath.Join(base,"web-token")
+ if len(os.Args)>1&&os.Args[1]=="setup-lan"{
+  if err:=setupLAN(base,os.Args[2:]);err!=nil{log.Fatal(err)};return
+ }
+ if len(os.Args)>1&&os.Args[1]=="serve-lan"{
+  if err:=serveLAN(base);err!=nil{log.Fatal(err)};return
+ }
  if len(os.Args)>1&&os.Args[1]=="init-token"{
   if err:=createToken(tokenPath);err!=nil{log.Fatal(err)}
   fmt.Println("Password created in /opt/knd/web-token; username knd");return

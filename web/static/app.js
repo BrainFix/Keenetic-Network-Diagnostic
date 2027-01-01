@@ -4,12 +4,13 @@ let busy=false, latest=null;
 const buttons=['startButton','mark','restart','recovered','stop'];
 function renderAccess(){
  const active=latest?.active===true, marked=latest?.output?.includes('Incident marked')===true;
- $('startButton').disabled=busy||!latest||active||latest.archive;
+ $('startButton').disabled=busy||!latest||active||latest.raw||latest.archive;
  $('mark').disabled=busy||!active||marked;
  $('restart').disabled=busy||!active||!marked;
  $('recovered').disabled=busy||!active||!marked;
- $('stop').disabled=busy||!active;
+ $('stop').disabled=busy||!(active||latest?.raw);
  const downloadable=latest?.archive===true&&!busy;
+ $('deleteArchive').disabled=!downloadable;
  $('download').classList.toggle('disabled',!downloadable);$('download').setAttribute('aria-disabled',String(!downloadable));
 }
 async function status(){
@@ -35,4 +36,5 @@ async function act(action,extra={}){
 $('start').addEventListener('submit',e=>{e.preventDefault();act('start',{scope:$('scope').value.trim(),depth:Number($('depth').value),lan:$('lan').value.trim(),wan:$('wan').value.trim(),pcap:$('pcap').checked})});
 for(const k of ['mark','restart','recovered','stop'])$(k).addEventListener('click',()=>act(k));
 $('download').addEventListener('click',e=>{if($('download').getAttribute('aria-disabled')==='true')e.preventDefault()});
+$('deleteArchive').addEventListener('click',()=>{if(confirm('Архив уже скачан? Удалить его с маршрутизатора без возможности восстановления?'))act('delete-archive')});
 renderAccess();status();connections();setInterval(()=>{if(!busy){status();connections()}},5000);

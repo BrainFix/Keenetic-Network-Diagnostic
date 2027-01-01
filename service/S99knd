@@ -1,0 +1,52 @@
+#!/bin/sh
+# Entware boot service. Only the panel starts automatically, never capture.
+set -u
+umask 077
+PATH=/opt/bin:/opt/sbin:/bin:/sbin:/usr/bin:/usr/sbin
+BASE=/opt/knd
+BIN=/opt/bin/knd-web
+PID="$BASE/web.pid"
+READY="$BASE/web.ready"
+running() {
+    [ -r "$PID" ] || return 1
+    read -r p st boot < "$PID" || return 1
+    case "$p" in ''|*[!0-9]*) return 1;; esac
+    [ "$p" -gt 1 ] && [ "$boot" = "$(cat /proc/sys/kernel/random/boot_id)" ] &&
+    [ "$st" = "$(sed 's/^.*) //' "/proc/$p/stat" 2>/dev/null | awk '{print $20}')" ] &&
+    [ "$(readlink -f "/proc/$p/exe" 2>/dev/null)" = "$(readlink -f "$BIN")" ] &&
+    kill -0 "$p" 2>/dev/null
+}
+start() {
+    running && { echo 'KND panel already running'; return 0; }
+    [ -x "$BIN" ] && [ -f "$BASE/lan.json" ] || return 1
+    rm -f "$PID" "$READY"
+    nohup "$BIN" serve-lan </dev/null > "$BASE/web.log" 2>&1 &
+    p=$!
+    st=$(sed 's/^.*) //' "/proc/$p/stat" 2>/dev/null | awk '{print $20}')
+    [ -n "$st" ] || { echo 'Cannot identify web process'; return 1; }
+    printf '%s %s %s\n' "$p" "$st" "$(cat /proc/sys/kernel/random/boot_id)" > "$PID"
+    i=0
+    while [ "$i" -lt 12 ]; do
+        if running && [ "$(cat "$READY" 2>/dev/null)" = "$p" ]; then echo 'KND panel started'; return 0; fi
+        kill -0 "$p" 2>/dev/null || break
+        sleep 1; i=$((i+1))
+    done
+    cat "$BASE/web.log" >&2
+    stop >/dev/null 2>&1 || :
+    return 1
+}
+stop() {
+    if running; then
+        kill -TERM "$p" || return 1
+        i=0; while running && [ "$i" -lt 10 ]; do sleep 1; i=$((i+1)); done
+        ! running || { echo 'KND web process did not stop'; return 1; }
+    fi
+    rm -f "$PID" "$READY"
+}
+case "${1:-}" in
+    start) start ;;
+    stop) stop ;;
+    restart) stop && start ;;
+    status) if running && [ "$(cat "$READY" 2>/dev/null)" = "$p" ]; then echo "KND panel running: $p"; else echo 'KND panel stopped'; exit 1; fi ;;
+    *) echo 'Usage: S99knd start|stop|restart|status'; exit 1 ;;
+esac

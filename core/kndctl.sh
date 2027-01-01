@@ -1,5 +1,5 @@
 #!/bin/sh
-# Keenetic Network Diagnostic 1.1.0-dev - Entware / BusyBox ash
+# Keenetic Network Diagnostic 1.1.0-dev.2 - Entware / BusyBox ash
 # No network configuration changes. All API requests are read-only.
 set -u
 umask 077
@@ -14,7 +14,7 @@ POLL=5
 LAN=br0
 WAN=eth3
 API=http://127.0.0.1:9090
-VERSION=1.1.0-dev
+VERSION=1.1.0-dev.2
 SEG=30
 POST=180
 # du -k is allocated KiB. Reserve space for active segment + archive.
@@ -344,7 +344,11 @@ uninstall_cmd() {
     [ "${1:-}" = --yes ] || die 'Uninstall deletes all diagnostic data. Confirm: kndctl uninstall --yes'
     ! running && [ ! -f "$BASE/active" ] || die 'Stop recording first; do not remove an active session'
     owned || die 'Unknown work directory; refusing removal'
-    rm -rf "$BASE" && rm -f "$BIN" || die 'Removal failed'
+    if [ -f "$BASE/lan.json" ] && [ -f /opt/etc/init.d/S99knd ]; then
+        sh /opt/etc/init.d/S99knd stop || die 'Cannot stop web service'
+        rm -f /opt/etc/init.d/S99knd /opt/bin/knd-web || die 'Cannot remove web service'
+    fi
+    rm -rf "$BASE" && rm -f "$BIN" || die 'Removal failed' 
     echo 'Keenetic Network Diagnostic removed.'
 }
 root

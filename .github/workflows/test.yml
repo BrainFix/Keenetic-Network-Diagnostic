@@ -15,19 +15,23 @@ jobs:
         with:
           go-version: '1.22.x'
       - run: go test ./... && go vet ./...
-      - run: sh -n core/kndctl.sh
+      - run: sh -n core/kndctl.sh && sh -n install.sh && sh -n service/S99knd
       - run: python3 tests/core_test.py
       - run: node --check web/static/app.js
-      - name: Build ARM64 test binary
+      - name: Build ARM64 test installer
         run: |
-          mkdir -p package
+          mkdir -p package artifact
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o package/knd-web ./web
           cp core/kndctl.sh package/
-          cp install.sh README.md package/
-          cd package
-          sha256sum knd-web kndctl.sh install.sh > SHA256SUMS
+          cp install.sh service/S99knd package/
+          (cd package && sha256sum knd-web kndctl.sh install.sh S99knd > SHA256SUMS)
+          python3 scripts/make_installer.py package artifact/knd-install-1.1.0-dev.2.sh
+          sh -n artifact/knd-install-1.1.0-dev.2.sh
+          python3 tests/check_installer.py package artifact/knd-install-1.1.0-dev.2.sh
+          cp README.md artifact/
+          (cd artifact && sha256sum knd-install-1.1.0-dev.2.sh > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
-          name: KND-1.1.0-dev-linux-arm64
-          path: package/
+          name: KND-1.1.0-dev.2-linux-arm64
+          path: artifact/
           retention-days: 7
