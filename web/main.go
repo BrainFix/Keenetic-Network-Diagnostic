@@ -38,6 +38,7 @@ type action struct {
  Scope string `json:"scope"`
  PCAP bool `json:"pcap"`
  Depth int `json:"depth"`
+ Budget int `json:"budget"`
  LAN string `json:"lan"`
  WAN string `json:"wan"`
 }
@@ -51,12 +52,14 @@ func arguments(a action) ([]string,error) {
  case "start":
   if a.Scope!="all" {ip:=net.ParseIP(a.Scope); if ip==nil || ip.To4()==nil || strings.Contains(a.Scope,":") {return nil,errors.New("Укажи all или IPv4")}}
   switch a.Depth {case 5,10,15,30: default:return nil,errors.New("Недопустимая глубина")}
+  if a.Budget==0{a.Budget=512}
+  switch a.Budget{case 256,512,1024: default:return nil,errors.New("Недопустимый лимит записи")}
   if a.LAN==""{a.LAN="auto"};if a.WAN==""{a.WAN="auto"}
   if !validInterface(a.LAN)||!validInterface(a.WAN)||(a.LAN==a.WAN&&a.LAN!="auto") {return nil,errors.New("Проверь интерфейсы")}
   capMode:="0";if a.PCAP {capMode="1"}
-  return []string{"start",a.Scope,capMode,fmt.Sprint(a.Depth),a.LAN,a.WAN},nil
+  return []string{"start",a.Scope,capMode,fmt.Sprint(a.Depth),a.LAN,a.WAN,fmt.Sprint(a.Budget)},nil
  case "mark":return []string{"mark"},nil
- case "stop":return []string{"stop"},nil
+ case "stop":return []string{"stop","--async"},nil
  default:return nil,errors.New("Неизвестная команда")
  }
 }
@@ -122,7 +125,9 @@ func (d *dashboard) act(w http.ResponseWriter,r *http.Request){
  if a.Action=="delete-archive" {
   if _,err:=os.Stat(filepath.Join(d.base,"active"));!os.IsNotExist(err){writeJSON(w,409,map[string]any{"error":"Сначала останови наблюдение"});return}
   if err:=os.Remove(filepath.Join(d.base,"knd-incident.tar.gz"));err!=nil{writeJSON(w,409,map[string]any{"error":"Не удалось удалить архив"});return}
-  if err:=os.Remove(filepath.Join(d.base,"last-incidents.txt"));err!=nil&&!os.IsNotExist(err){writeJSON(w,200,map[string]any{"output":"Архив удалён. Сводка отметок будет очищена при следующем запуске."});return}
+  for _,name:=range []string{"last-incidents.txt","last-storage.txt","last-result.txt"}{
+   if err:=os.Remove(filepath.Join(d.base,name));err!=nil&&!os.IsNotExist(err){writeJSON(w,200,map[string]any{"output":"Архив удалён. Сводка будет очищена при следующем запуске."});return}
+  }
   writeJSON(w,200,map[string]any{"output":"Архив удалён. Можно начать новую запись."});return
  }
  args,_:=arguments(a)
@@ -155,6 +160,8 @@ func (d *dashboard) archive(w http.ResponseWriter,r *http.Request){
  p:=filepath.Join(d.base,"knd-incident.tar.gz")
  f,err:=os.Open(p);if err!=nil{http.NotFound(w,r);return};defer f.Close()
  st,err:=f.Stat();if err!=nil||!st.Mode().IsRegular(){http.NotFound(w,r);return}
+ // Large archives need more than the standard 120-second response deadline.
+ _=http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30*time.Minute))
  w.Header().Set("Content-Disposition",`attachment; filename="knd-incident.tar.gz"`)
  w.Header().Set("Content-Type","application/gzip")
  http.ServeContent(w,r,"knd-incident.tar.gz",st.ModTime(),f)

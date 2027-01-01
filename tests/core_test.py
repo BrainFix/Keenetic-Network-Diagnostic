@@ -52,15 +52,21 @@ else: print(out)
     assert all(p.returncode==0 for p in ps), results
     assert {out.split('incident #')[1].split()[0] for out,err in results}=={'2','3'}, results
     assert (data/'session/mark.first').read_text()==first
+    # Cross the old 90 MiB threshold with the default 512 MiB limit.
+    with (data/'session/segments/pressure-test.bin').open('wb') as f:
+        for _ in range(96): f.write(b'0'*(1024*1024))
     time.sleep(6)
     assert kept <= {p.name for p in (data/'session/segments').glob('seg-*')}
     live=run(cli,'status').stdout
-    assert 'Incidents: 3' in live and 'Last incident:' in live
+    assert 'Incidents: 3' in live and 'Last incident:' in live and 'Budget KiB: 524288' in live
     assert (data/'active').exists(), 'marked capture unexpectedly stopped'
     assert not (data/'knd-incident.tar.gz').exists()
-    run(cli,'stop')
+    run(cli,'stop','--async')
     a=data/'knd-incident.tar.gz'
-    assert a.exists()
+    for _ in range(60):
+        if a.exists() and not (data/'active').exists(): break
+        time.sleep(1)
+    assert a.exists() and not (data/'active').exists()
     with tarfile.open(a) as t:
         names=t.getnames()
         events=t.extractfile('session/events.log').read().decode()
@@ -96,6 +102,36 @@ else: print(out)
         rows=[json.loads(row) for n in t.getnames() if n.endswith('mihomo.jsonl') for row in t.extractfile(n)]
         assert rows and {c['id'] for c in rows[0]['connections']}=={'tv','other'}
     assert not (data/'active').exists()
+    a.unlink()
+    run(cli,'start','192.0.2.10','0','5','lo','eth3','256')
+    assert 'Budget KiB: 262144' in run(cli,'status').stdout
+    run(cli,'mark')
+    with (data/'session/segments/pressure-test.bin').open('wb') as f:
+        for _ in range(257): f.write(b'0'*(1024*1024))
+    for _ in range(60):
+        if a.exists() and not (data/'active').exists(): break
+        time.sleep(1)
+    assert a.exists() and not (data/'active').exists()
+    with tarfile.open(a) as t:
+        assert t.extractfile('session/result.txt').read().strip()==b'MARKED_STORAGE_LIMIT'
+        assert t.extractfile('session/budget.kib').read().strip()==b'262144'
+    assert 'Last stop reason: MARKED_STORAGE_LIMIT' in run(cli,'status').stdout
+    a.unlink()
+    # Simulate reboot with raw files and a stale active flag; web stop
+    # must start a detached packer using the recorded session limit.
+    (data/'session/segments').mkdir(parents=True)
+    (data/'session/budget.kib').write_text('1048576\n')
+    (data/'session/segments/recovered.txt').write_text('recover me')
+    (data/'active').write_text('old-boot-id\n')
+    run(cli,'stop','--async')
+    for _ in range(60):
+        if a.exists() and not (data/'active').exists(): break
+        time.sleep(1)
+    assert a.exists() and not (data/'active').exists()
+    with tarfile.open(a) as t:
+        assert t.extractfile('session/budget.kib').read().strip()==b'1048576'
+        assert t.extractfile('session/result.txt').read().strip()==b'INTERRUPTED_BY_REBOOT'
+        assert t.extractfile('session/segments/recovered.txt').read()==b'recover me'
     a.unlink()
     run(cli,'start','192.0.2.10','1','5','lo','eth3')
     time.sleep(2)

@@ -22,5 +22,16 @@ vm.runInContext(source.slice(0,source.indexOf("renderAccess();status();connectio
   assert.equal(get('incidentCount').textContent,count);
   assert.equal(get('lastIncident').textContent,last);
  }
+ sandbox.response={output:'Recording: PID 1\nRaw KiB: 131072\nBudget KiB: 524288\nFree disk KiB: 2097152',active:true,raw:true};
+ await vm.runInContext('status()',sandbox);
+ assert.equal(get('storageProgress').value,25);
+ assert.equal(get('storageNote').textContent,'25% · лимит 512 МиБ');
+ assert.equal(get('diskFree').textContent,'Свободно на диске: 2.00 ГиБ');
+ assert.equal(get('budget').disabled,true);
+ sandbox.response={output:'Not recording\nRaw KiB: 530000\nBudget KiB: 524288\nLast stop reason: MARKED_STORAGE_LIMIT',active:false,archive:true};
+ await vm.runInContext('status()',sandbox);
+ assert.equal(get('storageProgress').value,100);
+ assert.match(get('stopReason').textContent,/Достигнут лимит записи/);
+ assert.equal(get('budget').disabled,false);
  console.log('PASS: repeated mark access, count, timestamp, stop/finalization/archive state');
 })().catch(e=>{console.error(e);process.exitCode=1});

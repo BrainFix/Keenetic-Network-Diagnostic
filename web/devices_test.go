@@ -41,7 +41,7 @@ host:
 }
 func TestAutomaticArguments(t *testing.T){
  args,e:=arguments(action{Action:"start",Scope:"all",Depth:5})
- if e!=nil||len(args)!=6||args[4]!="auto"||args[5]!="auto"{t.Fatalf("%v %v",args,e)}
+ if e!=nil||len(args)!=7||args[4]!="auto"||args[5]!="auto"||args[6]!="512"{t.Fatalf("%v %v",args,e)}
  if _,e=arguments(action{Action:"restart"});e==nil{t.Fatal("obsolete restart accepted")}
  if _,e=arguments(action{Action:"recovered"});e==nil{t.Fatal("obsolete recovered accepted")}
 }

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Keenetic Network Diagnostic 1.1.0-dev.5 - Entware / BusyBox ash
+# Keenetic Network Diagnostic 1.1.0-dev.6 - Entware / BusyBox ash
 # No network configuration changes. All API requests are read-only.
 set -u
 umask 077
@@ -14,10 +14,14 @@ POLL=5
 LAN=br0
 WAN=eth3
 API=http://127.0.0.1:9090
-VERSION=1.1.0-dev.5
+VERSION=1.1.0-dev.6
 SEG=30
-# du -k is allocated KiB. Reserve space for active segment + archive.
-BUDGET=92160
+# All storage figures are KiB (du/df -k). Limit refers to raw session data.
+BUDGET_MIB=512
+BUDGET=524288
+SEG_MARGIN=32768 # bounded active segment plus metadata
+ARCH_MARGIN=16384 # tar headers/packing overhead
+MIN_FREE=262144 # leave 256 MiB available to other services
 WORK="$BASE/session"
 RING="$WORK/segments"
 ARCH="$BASE/knd-incident.tar.gz"
@@ -30,6 +34,24 @@ die() { err "$*"; exit 1; }
 stamp() { date '+%Y-%m-%dT%H:%M:%S%z'; }
 mono() { awk '{print int($1)}' /proc/uptime; }
 sizek() { du -sk "$1" | awk 'NR==1 {print $1}'; }
+disk_free() { df -k "$BASE" | awk 'END {print $4}'; }
+number() { case "$1" in ''|*[!0-9]*) return 1;; *) return 0;; esac; }
+set_budget() {
+    case "$1" in 256|512|1024) BUDGET_MIB=$1; BUDGET=$((BUDGET_MIB*1024));; *) die 'Invalid recording limit: 256, 512 or 1024 MiB';; esac
+}
+session_budget() {
+    # Persist the selected limit with the session for status and reboot recovery.
+    b=$(cat "$WORK/budget.kib" 2>/dev/null) || return 1
+    case "$b" in 262144|524288|1048576) printf '%s\n' "$b";; *) return 1;; esac
+}
+start_required() { printf '%s\n' "$((2*(BUDGET+SEG_MARGIN)+ARCH_MARGIN+MIN_FREE))"; }
+recording_disk_ok() {
+    free=$(disk_free); raw=$(sizek "$WORK")
+    number "$free" && number "$raw" || return 1
+    # Reserve room for a complete archive of what is already recorded, plus
+    # the rest of the active segment and its archive counterpart.
+    [ "$free" -ge "$((raw+2*SEG_MARGIN+ARCH_MARGIN+MIN_FREE))" ]
+}
 starttime() { sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'; }
 running() {
     [ -r "$BASE/worker.pid" ] && [ -r "$BASE/active" ] || return 1
@@ -114,8 +136,9 @@ auto_lan() {
     fi
 }
 settings() {
-    [ "$#" -le 5 ] || die 'Usage: kndctl start [all|IPv4] [0|1] [5|10|15|30] [LAN] [WAN]'
+    [ "$#" -le 6 ] || die 'Usage: kndctl start [all|IPv4] [0|1] [5|10|15|30] [LAN] [WAN] [256|512|1024 MiB]'
     TV=${1:-all}; PCAP=${2:-0}; DEPTH=${3:-5}; LAN=${4:-auto}; WAN=${5:-auto}
+    set_budget "${6:-512}"
     if [ "$TV" != all ]; then
         case "$TV" in ''|*[!0-9.]*) die 'Invalid IPv4';; esac
         printf '%s\n' "$TV" | awk -F. 'NF==4 {ok=1;for(i=1;i<=4;i++)if($i==""||$i+0>255||length($i)>3||($i>0&&substr($i,1,1)=="0"))ok=0} END{exit !ok}' || die 'Invalid IPv4'
@@ -138,9 +161,9 @@ preflight() {
         tcpdump -i "$LAN" -d "$FILTER" >/dev/null 2>&1 || die 'LAN filter invalid'
         tcpdump -i "$WAN" -d 'tcp or udp or icmp or icmp6' >/dev/null 2>&1 || die 'WAN filter invalid'
     fi
-    free_k=$(df -k "$BASE" | awk 'END {print $4}')
-    case "$free_k" in ''|*[!0-9]*) die 'Cannot read disk space';; esac
-    [ "$free_k" -ge 524288 ] || die 'Need 512 MiB free on Entware'
+    free_k=$(disk_free); required=$(start_required)
+    number "$free_k" || die 'Cannot read disk space'
+    [ "$free_k" -ge "$required" ] || die "Need $(( (required+1023)/1024 )) MiB free on Entware for selected ${BUDGET_MIB} MiB limit, archive and reserve."
 }
 install() {
     root
@@ -293,17 +316,20 @@ archive() {
     for f in "$RING"/seg-*/api.tmp "$RING"/seg-*/mihomo.tmp "$RING"/seg-*/conntrack.tmp; do
         [ ! -f "$f" ] || rm -f "$f" || return 1
     done
-    # Raw <= ~115 MiB in ordinary bounded operation; check before duplicating.
-    k=$(sizek "$WORK")
-    case "$k" in ''|*[!0-9]*) err 'Cannot measure session'; return 1;; esac
-    [ "$k" -lt 120000 ] || { err 'Raw data retained: too large to archive under 256 MB limit.'; return 1; }
+    k=$(sizek "$WORK"); limit=$(session_budget)
+    number "$k" && number "$limit" || { err 'Cannot measure session or read its recording limit; raw retained.'; return 1; }
+    [ "$k" -le "$((limit+SEG_MARGIN))" ] || { err 'Raw data retained: recording exceeded segment safety margin.'; return 1; }
     [ ! -e "$ARCH" ] || { err 'Archive already exists; raw retained.'; return 1; }
-    rm -f "$BASE/.archive.partial"
-    if (ulimit -f 240000; nice -n 10 tar -czf "$BASE/.archive.partial" -C "$BASE" session) &&
+    rm -f "$BASE/.archive.partial" || return 1
+    cap=$((k+ARCH_MARGIN)); free=$(disk_free)
+    number "$free" && [ "$free" -ge "$((cap+MIN_FREE))" ] || { err 'Not enough free disk for archive and reserve; raw retained.'; return 1; }
+    # BusyBox ash and dash use 512-byte file-size blocks.
+    if (ulimit -f "$((cap*2))" && nice -n 10 tar -czf "$BASE/.archive.partial" -C "$BASE" session) &&
         gzip -t "$BASE/.archive.partial" &&
         mv "$BASE/.archive.partial" "$ARCH"; then
         [ ! -f "$WORK/result.txt" ] || cp "$WORK/result.txt" "$BASE/last-result.txt"
         [ ! -s "$INCIDENTS" ] || incident_summary "$INCIDENTS" > "$BASE/last-incidents.txt"
+        printf 'Raw KiB: %s\nBudget KiB: %s\n' "$k" "$limit" > "$BASE/last-storage.txt"
         rm -rf "$WORK"
         return 0
     fi
@@ -317,7 +343,7 @@ run_worker() {
     trap 'touch "$WORK/stop.request"' TERM INT
     printf '%s %s\n' "$$" "$(starttime "$$")" > "$BASE/worker.pid"
     (ulimit -f 1024; baseline > "$WORK/baseline.log" 2>&1)
-    event "START version=$VERSION scope=$TV pcap=$PCAP depth=$DEPTH lan=$LAN wan=$WAN"
+    event "START version=$VERSION scope=$TV pcap=$PCAP depth=$DEPTH lan=$LAN wan=$WAN budget_mib=$BUDGET_MIB"
     n=0; reason=STOP_REQUEST; cpu_high=0; prev_total=0; prev_idle=0
     while [ ! -f "$WORK/stop.request" ]; do
         if [ -s "$INCIDENTS" ]; then
@@ -325,6 +351,7 @@ run_worker() {
         else
             with_incident_lock prune || { reason=PRUNE_FAILED; break; }
         fi
+        recording_disk_ok || { reason=LOW_DISK; break; }
         n=$((n+1)); d="$RING/seg-$(printf '%08d' "$n")"
         mkdir "$d" || { reason=MKDIR_FAILED; break; }
         begin=$(mono); printf '%s uptime=%s\n' "$(stamp)" "$begin" > "$d/start.txt"
@@ -341,9 +368,8 @@ run_worker() {
                 resources || event "RESOURCE_SAMPLE_FAILED segment=$n"
                 next=$((t+10))
                 mem=$(health)
-                disk=$(df -k "$BASE" | awk 'END{print $4}')
                 if [ "$mem" -gt 0 ] && [ "$mem" -lt 32768 ]; then reason=LOW_MEMORY; touch "$WORK/stop.request"; break; fi
-                if [ "${disk:-0}" -lt 262144 ]; then reason=LOW_DISK; touch "$WORK/stop.request"; break; fi
+                if ! recording_disk_ok; then reason=LOW_DISK; touch "$WORK/stop.request"; break; fi
                 set -- $(awk '/^cpu /{printf "%.0f %.0f\n",$2+$3+$4+$5+$6+$7+$8+$9,$5+$6;exit}' /proc/stat)
                 if [ "$#" -eq 2 ]; then
                     total=$1; idle=$2
@@ -368,7 +394,7 @@ run_worker() {
         finish_caps
         printf '%s uptime=%s\n' "$(stamp)" "$(mono)" > "$d/end.txt"
         # Failure at the size cap is a recorded gap, not evidence of packet loss.
-        if [ -s "$INCIDENTS" ] && [ "$(sizek "$WORK")" -ge "$BUDGET" ]; then reason=MARKED_STORAGE_LIMIT; break; fi
+        if [ "$reason" = STOP_REQUEST ] && [ -s "$INCIDENTS" ] && [ "$(sizek "$WORK")" -ge "$BUDGET" ]; then reason=MARKED_STORAGE_LIMIT; break; fi
     done
     [ ! -f "$UNINSTALL" ] || return 0
     with_incident_lock touch "$BASE/finalizing" || return 1
@@ -388,10 +414,11 @@ start_cmd() {
     [ ! -f "$BASE/active" ] || die 'Active or interrupted session; use status.'
     mkdir -m 700 "$WORK" 2>/dev/null || die 'Session exists: use status; preserve raw data before retrying.'
     mkdir "$RING" || die 'Cannot create segments'
-    rm -f "$BASE/last-result.txt" "$BASE/last-incidents.txt"
+    printf '%s\n' "$BUDGET" > "$WORK/budget.kib" || die 'Cannot store recording limit'
+    rm -f "$BASE/last-result.txt" "$BASE/last-incidents.txt" "$BASE/last-storage.txt"
     # Archive finalization lock lives outside session.
     cat /proc/sys/kernel/random/boot_id > "$BASE/active" || die 'Cannot create active flag'
-    nohup nice -n 10 "$BIN" _run "$TV" "$PCAP" "$DEPTH" "$LAN" "$WAN" </dev/null >/dev/null 2>&1 &
+    nohup nice -n 10 "$BIN" _run "$TV" "$PCAP" "$DEPTH" "$LAN" "$WAN" "$BUDGET_MIB" </dev/null >/dev/null 2>&1 &
     i=0
     while [ "$i" -lt 5 ]; do
         running && { echo 'Recording started. Wait for requested history to fill if possible.'; return 0; }
@@ -411,14 +438,17 @@ status_cmd() {
     if running; then if [ -f "$BASE/finalizing" ]; then echo "Finalizing: PID $p"; elif [ -f "$WORK/stop.request" ]; then echo "Stopping: PID $p"; else echo "Recording: PID $p"; fi; elif [ -f "$BASE/active" ]; then echo 'Finalizing or stale active flag (see README)'; else echo 'Not recording'; fi
     if [ -d "$WORK" ]; then
         printf 'Raw KiB: '; sizek "$WORK"
+        budget=$(session_budget) && printf 'Budget KiB: %s\n' "$budget"
         s=$(oldest); if [ -n "$s" ]; then printf 'Oldest retained: '; cat "$s/start.txt"; fi
         [ ! -s "$INCIDENTS" ] || echo 'Incident marked; history frozen. Stop manually when ready.'
         incident_summary "$INCIDENTS"
         tail -n 8 "$WORK/events.log" 2>/dev/null || :
-        [ ! -f "$WORK/result.txt" ] || cat "$WORK/result.txt"
+        [ ! -f "$WORK/result.txt" ] || { printf 'Stop reason: '; cat "$WORK/result.txt"; }
     fi
     if [ -f "$ARCH" ]; then ls -lh "$ARCH"; if [ ! -d "$WORK" ]; then if [ -f "$BASE/last-incidents.txt" ]; then cat "$BASE/last-incidents.txt"; else echo "Incidents: 0"; fi; fi; fi
+    if [ -f "$ARCH" ] && [ ! -d "$WORK" ] && [ -f "$BASE/last-storage.txt" ]; then cat "$BASE/last-storage.txt"; fi
     [ ! -f "$BASE/last-result.txt" ] || { printf 'Last stop reason: '; cat "$BASE/last-result.txt"; }
+    printf 'Free disk KiB: '; disk_free
     printf 'Available RAM KiB: '; health
     df -h "$BASE"
 }
@@ -448,9 +478,40 @@ mark_cmd() {
     operation_lock
     with_incident_lock mark_locked "$ts" "$up"
 }
-stop_cmd() {
+# Recovery may have a large raw session but no worker (e.g. after reboot).
+# Start a detached packer for web requests, so HTTP timeouts cannot kill it.
+recover_async() {
+    operation_lock
     [ ! -f "$UNINSTALL" ] || die 'Uninstall in progress.'
-    if running && [ ! -f "$BASE/finalizing" ]; then touch "$WORK/stop.request" || die 'Cannot request stop'; fi
+    [ ! -f "$BASE/active" ] || die 'Another session operation is active; use status.'
+    [ -d "$WORK" ] && [ ! -f "$ARCH" ] || die 'No raw session to package.'
+    cat /proc/sys/kernel/random/boot_id > "$BASE/active" || die 'Cannot create active flag'
+    nohup nice -n 10 "$BIN" _pack </dev/null >/dev/null 2>&1 &
+    i=0
+    while [ "$i" -lt 5 ]; do
+        if running || { [ -f "$ARCH" ] && [ ! -f "$BASE/active" ]; }; then
+            echo 'Preparing archive; check status.'
+            return 0
+        fi
+        if [ ! -f "$BASE/active" ]; then die 'Archive failed; raw retained.'; fi
+        sleep 1; i=$((i+1))
+    done
+    die 'Packer did not confirm startup; inspect status.'
+}
+pack_worker() {
+    [ -f "$BASE/active" ] && [ -d "$WORK" ] && ! running || die 'Packer already running or not initialized'
+    touch "$BASE/finalizing" || return 1
+    printf '%s %s\n' "$$" "$(starttime "$$")" > "$BASE/worker.pid" || return 1
+    [ ! -f "$UNINSTALL" ] || return 0
+    archive
+}
+stop_cmd() {
+    [ "$#" -le 1 ] && { [ "$#" -eq 0 ] || [ "$1" = --async ]; } || die 'Usage: kndctl stop [--async]'
+    [ ! -f "$UNINSTALL" ] || die 'Uninstall in progress.'
+    if running; then
+        [ -f "$BASE/finalizing" ] || touch "$WORK/stop.request" || die 'Cannot request stop'
+        if [ "${1:-}" = --async ]; then echo 'Stop requested. Preparing archive; check status.'; return 0; fi
+    fi
     if [ -f "$BASE/active" ] && ! running && [ -s "$BASE/active" ] &&
       [ "$(cat "$BASE/active")" != "$(cat /proc/sys/kernel/random/boot_id)" ]; then
         rm -f "$BASE/active" "$BASE/finalizing" "$BASE/worker.pid" "$BASE/.archive.partial"
@@ -461,12 +522,16 @@ stop_cmd() {
     fi
     i=0
     while [ -f "$BASE/active" ] && [ "$i" -lt 90 ]; do sleep 1; i=$((i+1)); done
-    [ ! -f "$BASE/active" ] || die 'Worker still finalizing or interrupted; use status. Do not delete raw files.'
+    if [ -f "$BASE/active" ]; then
+        if running; then echo 'Stop requested; archive is being prepared. Check status.'; return 0; fi
+        die 'Worker interrupted; use status. Do not delete raw files.'
+    fi
     [ ! -f "$UNINSTALL" ] || return 0
     if [ -f "$ARCH" ]; then
         echo "Archive: $ARCH"
         [ ! -f "$BASE/last-result.txt" ] || { printf 'Stop reason: '; cat "$BASE/last-result.txt"; }
-    elif [ -d "$WORK" ]; then archive && echo "Archive: $ARCH" || die 'Archive failed; raw retained.'
+    elif [ -d "$WORK" ]; then
+        if [ "${1:-}" = --async ]; then recover_async; else archive && echo "Archive: $ARCH" || die 'Archive failed; raw retained.'; fi
     else echo 'No recording.'; fi
 }
 # Only KND tcpdump children with exact capture paths may be terminated if orphaned.
@@ -521,10 +586,11 @@ case "${1:-install}" in
             status) status_cmd ;;
             interfaces) shift; [ "$#" -le 1 ] || die 'Usage: kndctl interfaces [all|IPv4]'; settings "${1:-all}" 0 5 auto auto; printf 'LAN=%s\nWAN=%s\n' "$LAN" "$WAN" ;;
             mark) shift; mark_cmd "$@" ;;
-            stop) stop_cmd ;;
+            stop) shift; stop_cmd "$@" ;;
             uninstall) shift; uninstall_cmd "$@" ;;
             password) operation_lock; [ ! -f "$UNINSTALL" ] || die 'Uninstall in progress'; password_input set-password && sh /opt/etc/init.d/S99knd restart ;;
             _setup-lan) shift; password_input setup-lan "$@" ;;
+            _pack) [ "$#" -eq 1 ] || die "Invalid pack request"; pack_worker; ret=$?; rm -f "$BASE/active" "$BASE/finalizing" "$BASE/worker.pid"; exit "$ret" ;;
             _run) shift; settings "$@"; [ -f "$BASE/active" ] && [ -d "$RING" ] && ! running || die "Worker already running or not initialized"; run_worker; ret=$?; rm -f "$BASE/active" "$BASE/finalizing" "$BASE/worker.pid"; exit "$ret" ;;
             *) die 'Usage: kndctl start|status|mark|stop|password|uninstall --yes' ;;
         esac ;;
